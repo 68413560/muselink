@@ -347,24 +347,26 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
         .and_then(|v| v.to_str().ok())
         .is_some_and(|raw| crate::core::cli_runner::infer_mcp_client_target_worker(raw).is_some());
 
-    // JSON-RPC notifications have no "id".
+    // JSON-RPC notifications have no "id". Ignore malformed no-id non-notification payloads.
     if id.is_none() || method.starts_with("notifications/") {
-        if let Some(ref sess) = session_info {
-            state.tasks.record_mcp_client_activity_with_eligibility(
-                Some(sess.name.as_str()),
-                sess.version.as_deref(),
-                None,
-                false,
-                sess.capability_eligible,
-            );
-        } else if let Some(ref ua) = ua_fallback {
-            state.tasks.record_mcp_client_activity_with_eligibility(
-                Some(ua.as_str()),
-                None,
-                None,
-                false,
-                strict_ua_eligible,
-            );
+        if method.starts_with("notifications/") && !method.chars().any(char::is_control) {
+            if let Some(ref sess) = session_info {
+                state.tasks.record_mcp_client_activity_with_eligibility(
+                    Some(sess.name.as_str()),
+                    sess.version.as_deref(),
+                    None,
+                    false,
+                    sess.capability_eligible,
+                );
+            } else if let Some(ref ua) = ua_fallback {
+                state.tasks.record_mcp_client_activity_with_eligibility(
+                    Some(ua.as_str()),
+                    None,
+                    None,
+                    false,
+                    strict_ua_eligible,
+                );
+            }
         }
         return Response::builder()
             .status(StatusCode::ACCEPTED)
@@ -376,37 +378,49 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
 
     match method.as_str() {
         "initialize" => {
-            let raw_name = params
-                .get("clientInfo")
-                .and_then(|c| c.get("name"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.chars().any(char::is_control))
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 64);
-            let raw_title = params
-                .get("clientInfo")
-                .and_then(|c| c.get("title"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.chars().any(char::is_control))
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 64);
-            let from_client_info = resolve_initialize_client_name(raw_name, raw_title);
-            let cap_eligible = from_client_info.is_some() || strict_ua_eligible;
-            let client_name = from_client_info.or_else(|| ua_fallback.clone());
-            let client_version = params
-                .get("clientInfo")
+            let client_info = params.get("clientInfo");
+            let client_info_valid = match client_info {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(_)) => true,
+                Some(_) => false,
+            };
+            let name_res = match client_info.and_then(Value::as_object) {
+                Some(obj) => parse_strict_mcp_identity_field(obj, "name"),
+                None => Ok(None),
+            };
+            let title_res = match client_info.and_then(Value::as_object) {
+                Some(obj) => parse_strict_mcp_identity_field(obj, "title"),
+                None => Ok(None),
+            };
+            let identity_valid = client_info_valid && name_res.is_ok() && title_res.is_ok();
+            let raw_name = name_res.ok().flatten();
+            let raw_title = title_res.ok().flatten();
+            let from_client_info = if identity_valid {
+                resolve_initialize_client_name(raw_name, raw_title)
+            } else {
+                None
+            };
+            let cap_eligible = from_client_info.is_some() || (identity_valid && strict_ua_eligible);
+            let client_name = if identity_valid {
+                from_client_info.or_else(|| ua_fallback.clone())
+            } else {
+                None
+            };
+            let client_version = client_info
                 .and_then(|c| c.get("version"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            state.tasks.record_mcp_client_activity_with_eligibility(
-                client_name.as_deref(),
-                client_version.as_deref(),
-                None,
-                false,
-                cap_eligible,
-            );
+            if let Some(ref name) = client_name {
+                state.tasks.record_mcp_client_activity_with_eligibility(
+                    Some(name.as_str()),
+                    client_version.as_deref(),
+                    None,
+                    false,
+                    cap_eligible,
+                );
+            }
             let session_id = client_name.as_ref().map(|name| {
                 state.register_session(name.clone(), client_version.clone(), cap_eligible)
             });
@@ -493,18 +507,23 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let invalid_worker_kind_arg = args
-                .get("worker_kind")
-                .is_some_and(|v| !v.is_null() && worker_kind_arg(v).is_err());
+            let kind_required = matches!(
+                tool_name.as_str(),
+                "muselink_claim_task" | "muselink_handoff_to_muse"
+            );
+            let invalid_worker_kind_arg = match args.get("worker_kind") {
+                None => kind_required,
+                Some(v) => worker_kind_arg(v).is_err(),
+            };
             let validated_worker_kind = args
                 .get("worker_kind")
                 .and_then(|v| worker_kind_arg(v).ok());
-            let worker_name_arg = args
-                .get("worker_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.chars().any(char::is_control))
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 64);
+            let worker_name_res = match args.as_object() {
+                Some(obj) => parse_strict_mcp_identity_field(obj, "worker_name"),
+                None => Ok(None),
+            };
+            let invalid_worker_name_arg = worker_name_res.is_err();
+            let worker_name_arg = worker_name_res.ok().flatten();
             let (inferred_worker, name_cap_eligible) = if let Some(ref s) = session_info {
                 (Some(s.name.as_str()), s.capability_eligible)
             } else if let Some(wn) = worker_name_arg {
@@ -529,7 +548,10 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 validated_worker_kind
             };
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
-            if !invalid_worker_kind_arg {
+            if !invalid_worker_kind_arg
+                && !invalid_worker_name_arg
+                && (inferred_worker.is_some() || recorded_worker_kind.is_some())
+            {
                 state.tasks.record_mcp_client_activity_with_eligibility(
                     inferred_worker,
                     version,
@@ -912,6 +934,24 @@ fn validate_handoff_arrays(
         }
     }
     Ok(())
+}
+
+fn parse_strict_mcp_identity_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ()> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_str().ok_or(())?;
+    let trimmed = raw.trim();
+    if raw.chars().any(char::is_control) || trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(());
+    }
+    Ok(Some(trimmed))
 }
 
 fn worker_kind_arg(value: &Value) -> Result<&str, String> {
@@ -1352,6 +1392,7 @@ mod tests {
             }
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1368,6 +1409,134 @@ mod tests {
         assert_eq!(body["result"]["isError"], json!(true));
         assert!(rt.connected_mcp_workers().is_empty());
         assert!(rt.snapshot().mcp_clients.is_empty());
+
+        // Establish a real valid Dsh session, then age it past TTL and verify NONE of the
+        // malformed requests (even carrying Mcp-Session-Id + UA) refresh counters or timestamps.
+        let good_init = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "dsh", "version": "1.0" } }
+        });
+        let init_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::from(serde_json::to_vec(&good_init).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sid = init_resp
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        rt.backdate_mcp_client_for_test("dsh", "2020-01-01T00:00:00Z");
+        let snap_before = rt.snapshot();
+        let before_client = snap_before
+            .mcp_clients
+            .iter()
+            .find(|c| c.name == "dsh")
+            .unwrap()
+            .clone();
+        let before_global_seen = snap_before.mcp_last_seen_at.clone();
+        assert!(rt.connected_mcp_workers().is_empty());
+
+        let cases = vec![
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "initialize",
+                    "params": { "clientInfo": { "name": "ds\0h", "title": "dsh" } }
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "muselink_list_tasks",
+                        "arguments": { "worker_kind": null }
+                    }
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "muselink_claim_task",
+                        "arguments": { "task_id": "tsk_missing", "worker_id": "w-1" }
+                    }
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "muselink_list_tasks",
+                        "arguments": { "worker_name": "ds\0h" }
+                    }
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": {}
+                }),
+                false,
+            ),
+        ];
+        for (payload, expect_is_error) in cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::HOST, "127.0.0.1:18796")
+                        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                        .header(header::USER_AGENT, "dsh")
+                        .header(MCP_SESSION_HEADER, sid.as_str())
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if expect_is_error {
+                let b: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap())
+                        .unwrap();
+                assert_eq!(b["result"]["isError"], json!(true), "{payload}");
+            }
+        }
+        let snap_after = rt.snapshot();
+        let after_client = snap_after
+            .mcp_clients
+            .iter()
+            .find(|c| c.name == "dsh")
+            .unwrap();
+        assert_eq!(after_client.request_count, before_client.request_count);
+        assert_eq!(after_client.last_seen_at, before_client.last_seen_at);
+        assert_eq!(snap_after.mcp_last_seen_at, before_global_seen);
+        assert!(rt.connected_mcp_workers().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 

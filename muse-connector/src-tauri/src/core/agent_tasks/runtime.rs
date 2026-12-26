@@ -590,11 +590,7 @@ fn collect_active_mcp_workers(
             continue;
         }
         if task.worker.is_some()
-            && let Some(target) = task.claimed_worker_target.or_else(|| {
-                task.worker
-                    .as_ref()
-                    .and_then(|w| infer_mcp_client_target_worker(&w.worker_kind))
-            })
+            && let Some(target) = task.claimed_worker_target
         {
             active_task_targets.insert(target);
         }
@@ -7659,6 +7655,24 @@ mod tests {
             "expired Dsh must not be resurrected by display-truncated worker_kind/worker_name"
         );
 
+        // Legacy active task with no pre-resolved claimed_worker_target (e.g. old 48-char truncated record)
+        // must not resurrect an expired Dsh client either.
+        let (_, v3) = rt
+            .submit_task(&p, v075_request("p4c-legacy-no-enum"), "local")
+            .unwrap();
+        let mut w3 = worker();
+        w3.worker_id = "worker-3".into();
+        w3.worker_kind = "dsh".into();
+        w3.worker_name = None;
+        rt.claim_task(&v3.task_id, w3, None).unwrap();
+        if let Some(t) = rt.write_state().tasks.get_mut(&v3.task_id) {
+            t.claimed_worker_target = None;
+        }
+        assert!(
+            rt.connected_mcp_workers().is_empty(),
+            "legacy task without claimed_worker_target must not resurrect expired Dsh"
+        );
+
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -7680,18 +7694,27 @@ mod tests {
         std::fs::write(src_dir.join("work.txt"), "hello\n").unwrap();
         rt.release_claim(&id, "worker-1", "handoff", None).unwrap();
 
-        // Simulate lost/corrupted baseline record while keeping preserved worktree.
-        {
-            let mut st = rt.write_state();
-            st.baselines.remove(&id);
-        }
-        let baseline_path = rt.task_dir_for_test(&id).join("baseline.json");
-        let _ = std::fs::remove_file(&baseline_path);
+        // Simulate lost/corrupted git-baseline.json on disk followed by restart recovery.
+        let baseline_path = rt.task_dir_for_test(&id).join("git-baseline.json");
+        assert!(
+            baseline_path.is_file(),
+            "git-baseline.json must exist before removal"
+        );
+        std::fs::remove_file(&baseline_path).unwrap();
 
-        rt.claim_task(&id, worker(), None).unwrap();
-        let res = rt.submit_result(&id, "worker-1", result_input()).unwrap();
+        let reopened = AgentTaskRuntime::new(
+            &base.join("home"),
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            rt.access_for_test().clone(),
+        );
+        reopened.claim_task(&id, worker(), None).unwrap();
+        let res = reopened
+            .submit_result(&id, "worker-1", result_input())
+            .unwrap();
         assert_eq!(res.status, AgentTaskStatus::AwaitingReview);
-        let detail = rt
+        let detail = reopened
             .get_task_detail(&id)
             .unwrap()
             .events

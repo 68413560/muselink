@@ -535,6 +535,24 @@ fn read_and_hash_handle(
     Some((file_hasher.finalize().into(), file_bytes))
 }
 
+fn resolve_strict_untracked(
+    roots_map: &BTreeMap<String, PathBuf>,
+    source_cwd: &Path,
+    rel_str: &str,
+) -> Option<path_guard::Resolved> {
+    let mut resolved = path_guard::resolve(roots_map, "source", rel_str).ok()?;
+    let lexical = rel_str
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .fold(source_cwd.to_path_buf(), |mut p, c| {
+            p.push(c);
+            p
+        });
+    reject_reparse_ancestors(&lexical).ok()?;
+    resolved.reject_reparse = true;
+    Some(resolved)
+}
+
 /// 采集托管隔离副本所对应主仓库的双向快照：
 /// - 严格校验 `HEAD`（完整 40/64 位十六进制 SHA）与当前分支引用（区分同提交切分支）
 /// - `git status --porcelain=v1 -z -uall --ignore-submodules=none` 精确字节
@@ -595,8 +613,8 @@ pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourc
 
     let mut cached_bytes: Option<Vec<u8>> = None;
     let mut worktree_bytes: Option<Vec<u8>> = None;
-    let mut verified_untracked: Vec<(path_guard::Resolved, handle::DirectoryId, [u8; 32])> =
-        Vec::new();
+    let roots_map = BTreeMap::from([("source".to_owned(), source_cwd.to_path_buf())]);
+    let mut verified_untracked: Vec<(String, handle::DirectoryId, [u8; 32])> = Vec::new();
     let mut buf = [0u8; 16 * 1024];
 
     if status_before.stdout.is_empty() {
@@ -672,7 +690,6 @@ pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourc
         if untracked.len() > MAX_SOURCE_UNTRACKED_FILES {
             return None;
         }
-        let roots_map = BTreeMap::from([("source".to_owned(), source_cwd.to_path_buf())]);
         let mut total_bytes: u64 = 0;
         for rel in untracked {
             if !is_safe_repo_rel_path(&rel) {
@@ -691,7 +708,7 @@ pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourc
             if rel_str.is_empty() {
                 return None;
             }
-            let resolved = path_guard::resolve(&roots_map, "source", &rel_str).ok()?;
+            let resolved = resolve_strict_untracked(&roots_map, source_cwd, &rel_str)?;
             let mut file = handle::read(&resolved).ok()?;
             let file_id = handle::identify(&file).ok()?;
             let meta = file.metadata().ok()?;
@@ -705,7 +722,7 @@ pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourc
             let (file_digest, read_bytes) =
                 read_and_hash_handle(&mut file, remaining, Some(&mut hasher), &rel, &mut buf)?;
             total_bytes = total_bytes.checked_add(read_bytes)?;
-            verified_untracked.push((resolved, file_id, file_digest));
+            verified_untracked.push((rel_str, file_id, file_digest));
         }
         cached_bytes = Some(cached_diff.stdout);
         worktree_bytes = Some(worktree_diff.stdout);
@@ -772,8 +789,10 @@ pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourc
             return None;
         }
         let mut rehash_total: u64 = 0;
-        for (resolved, expected_id, expected_digest) in &verified_untracked {
-            let mut reopened = handle::read(resolved).ok()?;
+        for (rel_str, expected_id, expected_digest) in &verified_untracked {
+            // Re-resolve along the original requested path with strict no-reparse checking.
+            let resolved_after = resolve_strict_untracked(&roots_map, source_cwd, rel_str)?;
+            let mut reopened = handle::read(&resolved_after).ok()?;
             if handle::identify(&reopened).ok()? != *expected_id {
                 return None;
             }
@@ -2782,12 +2801,19 @@ mod tests {
 
     #[test]
     fn git_drift_failure_and_discard_residue_are_visible() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HANG_CALLS: AtomicUsize = AtomicUsize::new(0);
+        HANG_CALLS.store(0, Ordering::SeqCst);
+
         let dir = Fixture::new();
         let wt = dir.worktree();
-        FAKE_GIT.set(Some(|cwd, _| hang(cwd, "sleep")));
+        FAKE_GIT.set(Some(|cwd, _| {
+            HANG_CALLS.fetch_add(1, Ordering::SeqCst);
+            hang(cwd, "sleep")
+        }));
         let base = GitBaseline {
             source_preexisting_dirty_files: Some(vec![]),
-            source_head_commit: Some("0123456789abcdef".into()),
+            source_head_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
             source_dirty_fingerprint: Some("sha256-fixture".into()),
             ..Default::default()
         };
@@ -2797,6 +2823,10 @@ mod tests {
             ..Default::default()
         };
         check_managed_source_repo_drift(&mut evidence, &dir.0, &base);
+        assert!(
+            HANG_CALLS.load(Ordering::SeqCst) >= 1,
+            "hang fixture must actually be invoked"
+        );
         assert!(!evidence.collection_complete);
         FAKE_GIT.set(Some(|_, _| reply(0, "")));
         assert!(
@@ -3377,6 +3407,72 @@ mod tests {
         };
         check_managed_source_repo_drift(&mut ev_sw, &subdir, &switch_base);
         assert!(!ev_sw.drift_warnings.is_empty());
+
+        // 6. Regular untracked file inside subdir succeeds (control), while any in-scope symlink
+        // (including repointed to a same-content file or swapped from a regular file) fails closed (C-01).
+        fs::write(subdir.join("regular.txt"), "same\n").unwrap();
+        assert!(
+            capture_managed_source_snapshot(&subdir).is_some(),
+            "regular untracked file inside source_cwd must succeed"
+        );
+        fs::write(subdir.join("target_a.txt"), "same\n").unwrap();
+        fs::write(subdir.join("target_b.txt"), "same\n").unwrap();
+        let require_symlinks = cfg!(unix)
+            || std::env::var("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").as_deref() == Ok("1");
+        let make_file_symlink = |target: &Path, link: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                match std::os::windows::fs::symlink_file(target, link) {
+                    Ok(()) => true,
+                    Err(e) if !require_symlinks && matches!(e.raw_os_error(), Some(5 | 1314)) => {
+                        false
+                    }
+                    Err(e) => panic!("failed to create test symlink: {e}"),
+                }
+            }
+        };
+        let link_path = subdir.join("link.txt");
+        if make_file_symlink(&subdir.join("target_a.txt"), &link_path) {
+            assert!(
+                capture_managed_source_snapshot(&subdir).is_none(),
+                "untracked symlink inside source_cwd must fail closed"
+            );
+            fs::remove_file(&link_path).unwrap();
+            assert!(make_file_symlink(&subdir.join("target_b.txt"), &link_path));
+            assert!(
+                capture_managed_source_snapshot(&subdir).is_none(),
+                "repointed untracked symlink to same-content file must fail closed"
+            );
+            fs::remove_file(&link_path).unwrap();
+
+            // Regular file -> symlink swap between baseline and delivery must mark evidence incomplete.
+            let swap_path = subdir.join("swap.txt");
+            fs::write(&swap_path, "same\n").unwrap();
+            let reg_snap = capture_managed_source_snapshot(&subdir).unwrap();
+            fs::remove_file(&swap_path).unwrap();
+            assert!(make_file_symlink(&subdir.join("target_a.txt"), &swap_path));
+            let reg_base = GitBaseline {
+                git_available: true,
+                source_preexisting_dirty_files: Some(reg_snap.dirty_files),
+                source_head_commit: Some(reg_snap.head_commit),
+                source_dirty_fingerprint: Some(reg_snap.dirty_fingerprint),
+                ..Default::default()
+            };
+            let mut ev_swap = GitEvidence {
+                git_available: true,
+                workspace_mode: WorkspaceMode::ManagedWorktree,
+                collection_complete: true,
+                evidence_complete: Some(true),
+                ..Default::default()
+            };
+            check_managed_source_repo_drift(&mut ev_swap, &subdir, &reg_base);
+            assert!(!ev_swap.collection_complete);
+            assert_eq!(ev_swap.evidence_complete, Some(false));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
