@@ -1353,7 +1353,7 @@ pub(crate) enum AutoStartError {
 }
 
 type PostExitCheckFn =
-    Arc<dyn Fn(&str, LocalCliTool, Option<&str>) -> Option<String> + Send + Sync>;
+    Arc<dyn Fn(&str, &str, LocalCliTool, Option<&str>) -> Option<String> + Send + Sync>;
 type UnclaimedCheckFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type SecretProtectFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -2207,7 +2207,16 @@ impl CliRunner {
             }
         }
 
+        let mut slot_guard = RunSlotGuard {
+            inner: self.inner.clone(),
+            on_change: self.on_change.clone(),
+            on_finished: self.on_finished.clone(),
+            task_id: task_id.clone(),
+            run_id: String::new(),
+            armed: true,
+        };
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
+        slot_guard.run_id = execution.run_id.clone();
         {
             let mut guard = inner.lock().unwrap();
             if let Some(active) = guard.active.get_mut(&task_id) {
@@ -2256,6 +2265,7 @@ impl CliRunner {
             if wake_slot {
                 self.notify_reservation_released();
             }
+            slot_guard.armed = false;
             return Err(AutoStartError::Failed(err));
         }
 
@@ -2298,6 +2308,7 @@ impl CliRunner {
                     error: Some("stopped by user".to_owned()),
                     ..view
                 });
+            slot_guard.armed = false;
             return Ok(stopped);
         }
 
@@ -2335,6 +2346,7 @@ impl CliRunner {
                 run_timeout,
                 pre_claim_timeout,
                 cancel_rx,
+                slot_guard,
                 #[cfg(test)]
                 before_spawn,
             )
@@ -2651,26 +2663,28 @@ async fn terminate_child_tree(
 
 // The normal finish path owns the slot again as soon as the await returns.
 // Dropping the future (or a panicking callback) must not strand capacity.
-struct RunSlotGuard<'a> {
-    inner: &'a Arc<Mutex<RunnerInner>>,
-    on_change: &'a Arc<dyn Fn() + Send + Sync>,
-    on_finished: &'a RunnerCallbackSlot,
-    task_id: &'a str,
-    run_id: &'a str,
+struct RunSlotGuard {
+    inner: Arc<Mutex<RunnerInner>>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    on_finished: RunnerCallbackSlot,
+    task_id: String,
+    run_id: String,
     armed: bool,
 }
 
-impl Drop for RunSlotGuard<'_> {
+impl Drop for RunSlotGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
         let removed = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.active.get(self.task_id).map(|r| r.run_id.as_str()) == Some(self.run_id) {
-                guard.active.remove(self.task_id);
+            if guard.active.get(&self.task_id).map(|r| r.run_id.as_str())
+                == Some(self.run_id.as_str())
+            {
+                guard.active.remove(&self.task_id);
                 guard.pending_slot_wakeup = false;
-                if let Some(view) = guard.runs.get_mut(self.task_id)
+                if let Some(view) = guard.runs.get_mut(&self.task_id)
                     && matches!(view.state, "starting" | "running" | "verifying")
                 {
                     view.state = "stopped";
@@ -2682,14 +2696,18 @@ impl Drop for RunSlotGuard<'_> {
             }
         };
         if removed {
-            (self.on_change)();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (self.on_change)();
+            }));
             let cb = self
                 .on_finished
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(cb) = cb {
-                cb();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cb();
+                }));
             }
         }
     }
@@ -2773,17 +2791,9 @@ async fn run_managed_cli(
     run_timeout: Duration,
     pre_claim_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
+    mut slot_guard: RunSlotGuard,
     #[cfg(test)] before_spawn: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    let run_id = execution.run_id.clone();
-    let mut slot_guard = RunSlotGuard {
-        inner: &inner,
-        on_change: &on_change,
-        on_finished: &on_finished,
-        task_id: &task_id,
-        run_id: &run_id,
-        armed: true,
-    };
     let early_cancelled = {
         let guard = inner.lock().unwrap();
         guard.active.get(&task_id).is_none_or(|run| run.cancelled) || cancel_rx.try_recv().is_ok()
@@ -3139,7 +3149,7 @@ async fn run_managed_cli(
                         rt.is_task_claimed_without_submission_for_run(&task_id, &execution.run_id)
                     }));
             let unclaimed_error = if should_diagnose {
-                verifier.and_then(|cb| cb(&task_id, tool, check_tail))
+                verifier.and_then(|cb| cb(&task_id, &execution.run_id, tool, check_tail))
             } else {
                 None
             };
@@ -3849,7 +3859,7 @@ mod tests {
         let mut custom = BTreeMap::new();
         custom.insert(LocalCliTool::Codex, script.to_string_lossy().into_owned());
         let runner = CliRunner::new(custom, Arc::new(|| {}));
-        runner.set_post_exit_check(Arc::new(|_task_id, tool, tail| {
+        runner.set_post_exit_check(Arc::new(|_task_id, _run_id, tool, tail| {
             Some(diagnose_unclaimed_zero_exit(tool, tail))
         }));
 
@@ -4583,7 +4593,7 @@ mod tests {
             stdout_quote.to_string_lossy().into_owned(),
         );
         let runner = CliRunner::new(custom, Arc::new(|| {}));
-        runner.set_post_exit_check(Arc::new(|_task_id, tool, stderr_tail| {
+        runner.set_post_exit_check(Arc::new(|_task_id, _run_id, tool, stderr_tail| {
             diagnose_claimed_stalled_zero_exit(tool, stderr_tail)
         }));
         runner
@@ -5368,5 +5378,71 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p2_01_owned_run_slot_guard_cleans_unpolled_slot_and_swallows_callback_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let on_change_called = Arc::new(AtomicBool::new(false));
+        let on_change_flag = on_change_called.clone();
+        let runner = CliRunner::new(
+            BTreeMap::new(),
+            Arc::new(move || {
+                on_change_flag.store(true, Ordering::SeqCst);
+                panic!("simulated on_change panic");
+            }),
+        );
+        let finished_called = Arc::new(AtomicBool::new(false));
+        let finished_flag = finished_called.clone();
+        runner.set_on_finished(Arc::new(move || {
+            finished_flag.store(true, Ordering::SeqCst);
+        }));
+        {
+            let mut guard = runner.inner.lock().unwrap();
+            guard.active.insert(
+                "tsk_guard".into(),
+                ActiveRun {
+                    run_id: "run_guard_1".into(),
+                    cancel_tx: None,
+                    cancelled: false,
+                },
+            );
+            guard.pending_slot_wakeup = true;
+            CliRunner::insert_run_view(
+                &mut guard,
+                "tsk_guard",
+                CliRunView {
+                    task_id: "tsk_guard".into(),
+                    tool: LocalCliTool::Codex,
+                    state: "starting",
+                    started_at: now_iso(),
+                    finished_at: None,
+                    exit_code: None,
+                    output_tail: None,
+                    error: None,
+                },
+            );
+        }
+        let guard = RunSlotGuard {
+            inner: runner.inner.clone(),
+            on_change: runner.on_change.clone(),
+            on_finished: runner.on_finished.clone(),
+            task_id: "tsk_guard".into(),
+            run_id: "run_guard_1".into(),
+            armed: true,
+        };
+        drop(guard);
+        assert_eq!(runner.active_count(), 0);
+        assert!(!runner.has_pending_slot_wakeup());
+        assert!(on_change_called.load(Ordering::SeqCst));
+        assert!(finished_called.load(Ordering::SeqCst));
+        let view = runner
+            .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+            .runs
+            .into_iter()
+            .find(|v| v.task_id == "tsk_guard")
+            .unwrap();
+        assert_eq!(view.state, "stopped");
+        assert!(view.finished_at.is_some());
     }
 }

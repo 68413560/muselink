@@ -610,9 +610,11 @@ fn collect_active_mcp_workers(
         let Some(target) = resolve_client_target_worker(client) else {
             continue;
         };
-        let is_fresh = chrono::DateTime::parse_from_rfc3339(&client.last_seen_at)
-            .map(|dt| now_sec.saturating_sub(dt.timestamp()) <= ACTIVE_MCP_CLIENT_TTL_SECS)
-            .unwrap_or(true);
+        let is_fresh = client
+            .last_trusted_seen_at
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .is_some_and(|dt| now_sec.saturating_sub(dt.timestamp()) <= ACTIVE_MCP_CLIENT_TTL_SECS);
         if is_fresh || active_task_targets.contains(&target) {
             set.insert(target);
         }
@@ -895,9 +897,12 @@ impl AgentTaskRuntime {
                 if let Some(entry) = st.mcp_clients.get_mut(&key) {
                     entry.last_seen_at = now.clone();
                     entry.request_count = entry.request_count.saturating_add(1);
-                    if capability_eligible && !entry.capability_eligible {
-                        entry.capability_eligible = true;
-                        notify = true;
+                    if capability_eligible {
+                        if !entry.capability_eligible {
+                            entry.capability_eligible = true;
+                            notify = true;
+                        }
+                        entry.last_trusted_seen_at = Some(now.clone());
                     }
                     if cleaned_version.is_some() && entry.version != cleaned_version {
                         entry.version = cleaned_version.clone();
@@ -928,6 +933,7 @@ impl AgentTaskRuntime {
                             version: cleaned_version,
                             worker_kind: cleaned_kind,
                             capability_eligible,
+                            last_trusted_seen_at: capability_eligible.then(|| now.clone()),
                             first_seen_at: now.clone(),
                             last_seen_at: now.clone(),
                             request_count: 1,
@@ -1228,6 +1234,20 @@ impl AgentTaskRuntime {
         self.zero_exit_delivery_state(task_id, run_id) == ZeroExitDeliveryState::ClaimedWaiting
     }
 
+    pub(crate) fn is_task_still_queued_for_run(&self, task_id: &str, run_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        let Some(t) = st.tasks.get(task_id) else {
+            return false;
+        };
+        !st.is_effectively_archived(t)
+            && t.status == AgentTaskStatus::Queued
+            && t.cli_executions
+                .iter()
+                .rev()
+                .find(|r| r.run_id == run_id)
+                .is_some_and(|r| !r.claimed && r.handoff == t.handoff_count)
+    }
+
     pub(crate) fn zero_exit_delivery_state(
         &self,
         task_id: &str,
@@ -1243,15 +1263,17 @@ impl AgentTaskRuntime {
         let Some(run) = t.cli_executions.iter().rev().find(|r| r.run_id == run_id) else {
             return ZeroExitDeliveryState::NotDelivered;
         };
+        if t.status == AgentTaskStatus::Cancelled
+            || t.handoff_count != run.handoff
+            || (run.claimed
+                && t.worker.as_ref().map(|w| w.worker_id.as_str()) != run.worker_id.as_deref())
+        {
+            return ZeroExitDeliveryState::NotDelivered;
+        }
         if run.delivered {
             return ZeroExitDeliveryState::Delivered;
         }
         if !run.claimed {
-            return ZeroExitDeliveryState::NotDelivered;
-        }
-        if t.handoff_count != run.handoff
-            || t.worker.as_ref().map(|w| w.worker_id.as_str()) != run.worker_id.as_deref()
-        {
             return ZeroExitDeliveryState::NotDelivered;
         }
         match t.status {
@@ -1476,8 +1498,11 @@ impl AgentTaskRuntime {
                 } else {
                     t.source_cwd.clone()
                 };
-                let eff_plan = t.spec.require_plan_review
-                    || effective_policy_for_space(&st, &t.space_id).force_plan_review;
+                let plan_already_approved =
+                    t.plan.as_ref().is_some_and(|p| p.approved == Some(true));
+                let eff_plan = !plan_already_approved
+                    && (t.spec.require_plan_review
+                        || effective_policy_for_space(&st, &t.space_id).force_plan_review);
                 (
                     (t.created_at.clone(), t.last_change_seq, t.task_id.clone()),
                     QueuedAutoDispatchCandidate {
@@ -2379,21 +2404,8 @@ impl AgentTaskRuntime {
                 Some(_) if st.deleting.contains(id) => "task_being_deleted",
                 Some(t) if st.is_effectively_archived(t) => "task_archived",
                 Some(t) if t.direction != TaskDirection::MuseToAgent => "wrong_direction",
-                Some(t)
-                    if item
-                        .expected_space_id
-                        .as_deref()
-                        .is_some_and(|s| s != t.space_id) =>
-                {
-                    "space_changed"
-                }
-                Some(t)
-                    if item
-                        .expected_change_seq
-                        .is_some_and(|seq| seq != t.last_change_seq) =>
-                {
-                    "task_changed"
-                }
+                Some(t) if t.space_id != item.expected_space_id => "space_changed",
+                Some(t) if t.last_change_seq != item.expected_change_seq => "task_changed",
                 Some(t) if t.status != AgentTaskStatus::AwaitingReview => "not_awaiting_review",
                 Some(_) => {
                     self.accept_review(
@@ -4223,6 +4235,20 @@ impl AgentTaskRuntime {
             record.status = AgentTaskStatus::Claimed;
             record.worker = Some(worker.clone());
             record.to = Some(TaskEndpoint::agent(Some(&worker)));
+            let expected_tool_p1 = record
+                .effective_target_worker()
+                .and_then(TargetWorker::as_managed_cli);
+            if let Some(run) = record.cli_executions.last_mut()
+                && expected_tool_p1
+                    .or(worker_tool)
+                    .is_none_or(|tool| run.tool == tool)
+                && Some(run.run_id.as_str()) == cli_run_id
+                && run.finished_at.is_none()
+                && run.handoff == record.handoff_count
+            {
+                run.claimed = true;
+                run.worker_id = Some(worker.worker_id.clone());
+            }
             record.updated_at = now_iso();
             self.push_event(
                 record,
@@ -5880,6 +5906,13 @@ impl AgentTaskRuntime {
             record.status = AgentTaskStatus::Queued;
             record.worker = None;
             record.to = Some(TaskEndpoint::agent(None));
+            if let Some(run) = record.cli_executions.last_mut()
+                && run.handoff == record.handoff_count
+                && !run.delivered
+            {
+                run.claimed = false;
+                run.worker_id = None;
+            }
             self.push_event(
                 record,
                 "claim_rolled_back",
@@ -7431,11 +7464,17 @@ mod tests {
         rt.set_task_archived(&archived, true).unwrap();
         let deleting = v075_deliver(&rt, &p, "deleting").task_id;
         rt.write_state().deleting.insert(deleting.clone());
-        let item = |id: &str| BatchAcceptItem {
-            task_id: id.into(),
-            expected_space_id: None,
-            expected_change_seq: None,
+        let item = |id: &str| {
+            let detail = rt.get_task_detail(id);
+            BatchAcceptItem {
+                task_id: id.into(),
+                expected_space_id: detail
+                    .as_ref()
+                    .map_or_else(|| DEFAULT_SPACE_ID.into(), |d| d.space_id.clone()),
+                expected_change_seq: detail.map_or(0, |d| d.last_change_seq),
+            }
         };
+        assert!(serde_json::from_str::<BatchAcceptItem>(r#"{"task_id":"only"}"#).is_err());
         assert!(matches!(
             rt.batch_accept_tasks(&[], "desktop", None),
             Err(TaskError::Invalid(_))
@@ -7519,13 +7558,13 @@ mod tests {
                 &[
                     BatchAcceptItem {
                         task_id: moved.task_id.clone(),
-                        expected_space_id: Some(DEFAULT_SPACE_ID.into()),
-                        expected_change_seq: Some(moved_seq),
+                        expected_space_id: DEFAULT_SPACE_ID.into(),
+                        expected_change_seq: moved_seq,
                     },
                     BatchAcceptItem {
                         task_id: redelivered.task_id.clone(),
-                        expected_space_id: Some(DEFAULT_SPACE_ID.into()),
-                        expected_change_seq: Some(old_seq),
+                        expected_space_id: DEFAULT_SPACE_ID.into(),
+                        expected_change_seq: old_seq,
                     },
                 ],
                 "desktop",
@@ -13925,6 +13964,7 @@ mod tests {
             let mut st = rt.state.lock().unwrap();
             if let Some(entry) = st.mcp_clients.get_mut("windsurf-vscode") {
                 entry.last_seen_at = "2020-01-01T00:00:00Z".into();
+                entry.last_trusted_seen_at = Some("2020-01-01T00:00:00Z".into());
             }
         }
         assert!(

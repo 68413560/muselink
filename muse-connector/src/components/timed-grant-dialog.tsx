@@ -151,7 +151,7 @@ export default function TimedGrantDialog({
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [open, selectionKey, delaySeconds, tier, preset, rawDuration]);
+  }, [open, selectionKey, delaySeconds, tier, preset, rawDuration, providerKind]);
 
   const overwriteCount = useMemo(
     () => selectedIds.filter((id) => grantsByToken.has(id)).length,

@@ -201,8 +201,8 @@ export interface BatchAcceptSkipped {
 }
 export interface BatchAcceptItem {
   task_id: string;
-  expected_space_id?: string | null;
-  expected_change_seq?: number | null;
+  expected_space_id: string;
+  expected_change_seq: number;
 }
 export interface BatchAcceptOutcome {
   accepted_ids: string[];

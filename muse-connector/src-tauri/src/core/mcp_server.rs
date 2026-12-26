@@ -45,6 +45,7 @@ const MAX_MCP_SESSIONS: usize = 64;
 struct McpSessionInfo {
     name: String,
     version: Option<String>,
+    capability_eligible: bool,
 }
 
 #[derive(Clone)]
@@ -67,7 +68,12 @@ impl LocalMcpState {
         }
     }
 
-    fn register_session(&self, name: String, version: Option<String>) -> String {
+    fn register_session(
+        &self,
+        name: String,
+        version: Option<String>,
+        capability_eligible: bool,
+    ) -> String {
         let session_id = format!("mcps_{}", token::generate());
         let mut map = self.sessions.write().unwrap();
         if map.len() >= MAX_MCP_SESSIONS
@@ -75,7 +81,14 @@ impl LocalMcpState {
         {
             map.remove(&first_key);
         }
-        map.insert(session_id.clone(), McpSessionInfo { name, version });
+        map.insert(
+            session_id.clone(),
+            McpSessionInfo {
+                name,
+                version,
+                capability_eligible,
+            },
+        );
         session_id
     }
 
@@ -342,7 +355,7 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 sess.version.as_deref(),
                 None,
                 false,
-                true,
+                sess.capability_eligible,
             );
         } else if let Some(ref ua) = ua_fallback {
             state.tasks.record_mcp_client_activity_with_eligibility(
@@ -392,9 +405,9 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 false,
                 cap_eligible,
             );
-            let session_id = client_name
-                .as_ref()
-                .map(|name| state.register_session(name.clone(), client_version.clone()));
+            let session_id = client_name.as_ref().map(|name| {
+                state.register_session(name.clone(), client_version.clone(), cap_eligible)
+            });
             let mut resp = json_resp(
                 StatusCode::OK,
                 json!({
@@ -409,7 +422,7 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                             "name": "muselink-local-mcp",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "MuseLink local agent task bridge. Use muselink_list_tasks to discover approved tasks, muselink_claim_task to lock one, follow require_plan_review when enabled, post progress with muselink_post_update, ask clarifications via muselink_ask_clarification instead of guessing, hand off smoothly on quota/interruptions with muselink_release_task, send reverse deliverables via muselink_list_muses + muselink_handoff_to_muse, and finish with muselink_submit_result."
+                        "instructions": "MuseLink local agent task bridge. Use muselink_list_tasks to discover approved tasks, muselink_claim_task to lock one, follow effective_require_plan_review when enabled unless a plan is already approved, post progress with muselink_post_update, ask clarifications via muselink_ask_clarification instead of guessing, hand off smoothly on quota/interruptions with muselink_release_task, send reverse deliverables via muselink_list_muses + muselink_handoff_to_muse, and finish with muselink_submit_result."
                     }
                 }),
             );
@@ -425,7 +438,9 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .as_ref()
                 .map(|s| s.name.as_str())
                 .or(ua_fallback.as_deref());
-            let cap_eligible = session_info.is_some() || strict_ua_eligible;
+            let cap_eligible = session_info
+                .as_ref()
+                .map_or(strict_ua_eligible, |s| s.capability_eligible);
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
             state.tasks.record_mcp_client_activity_with_eligibility(
                 name,
@@ -444,7 +459,9 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .as_ref()
                 .map(|s| s.name.as_str())
                 .or(ua_fallback.as_deref());
-            let cap_eligible = session_info.is_some() || strict_ua_eligible;
+            let cap_eligible = session_info
+                .as_ref()
+                .map_or(strict_ua_eligible, |s| s.capability_eligible);
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
             state.tasks.record_mcp_client_activity_with_eligibility(
                 name,
@@ -481,10 +498,14 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .or_else(|| args.get("worker_name").and_then(Value::as_str))
                 .or(worker_kind)
                 .or(ua_fallback.as_deref());
-            let cap_eligible = session_info.is_some()
+            let cap_eligible = session_info.as_ref().is_some_and(|s| s.capability_eligible)
                 || args.get("worker_name").and_then(Value::as_str).is_some()
                 || worker_kind.is_some()
                 || strict_ua_eligible;
+            let session_target = session_info
+                .as_ref()
+                .filter(|s| s.capability_eligible)
+                .and_then(|s| crate::core::cli_runner::infer_mcp_client_target_worker(&s.name));
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
             state.tasks.record_mcp_client_activity_with_eligibility(
                 inferred_worker,
@@ -495,7 +516,7 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
             );
             let tasks = state.tasks.clone();
             let call_res = tauri::async_runtime::spawn_blocking(move || {
-                dispatch_tool(&tasks, &tool_name, args)
+                dispatch_tool_with_session(&tasks, &tool_name, args, session_target)
             })
             .await
             .unwrap_or_else(|_| Err("internal worker thread failure".to_owned()));
@@ -535,7 +556,17 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
     }
 }
 
+#[cfg(test)]
 fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Value, String> {
+    dispatch_tool_with_session(tasks, name, args, None)
+}
+
+fn dispatch_tool_with_session(
+    tasks: &AgentTaskRuntime,
+    name: &str,
+    args: Value,
+    session_target: Option<crate::core::cli_runner::TargetWorker>,
+) -> Result<Value, String> {
     if !tasks.is_enabled() {
         return Err("MuseLink Agent Tasks are currently disabled.".to_owned());
     }
@@ -634,8 +665,20 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
         }
         "muselink_claim_task" => {
             let task_id = req_str(&args, "task_id")?;
+            let claimed_kind = worker_kind_arg(&args["worker_kind"])?;
+            if let (Some(sess_w), Ok(claimed_w)) = (
+                session_target,
+                crate::core::cli_runner::parse_target_worker(claimed_kind),
+            ) && sess_w != claimed_w
+            {
+                return Err(format!(
+                    "worker_kind '{}' conflicts with connected MCP session client '{}'",
+                    claimed_w.id(),
+                    sess_w.id()
+                ));
+            }
             let worker = WorkerIdentity {
-                worker_kind: worker_kind_arg(&args["worker_kind"])?.to_owned(),
+                worker_kind: claimed_kind.to_owned(),
                 worker_id: req_str(&args, "worker_id")?.to_owned(),
                 worker_name: args
                     .get("worker_name")
@@ -976,7 +1019,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "muselink_submit_plan",
-            "description": "Submit a concise execution plan before editing files when require_plan_review is true.",
+            "description": "Submit a concise execution plan before editing files when effective_require_plan_review is true and no plan has been approved yet.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id", "worker_id", "summary", "files_to_touch"],
@@ -2284,6 +2327,145 @@ mod tests {
         assert!(
             rt.connected_mcp_workers()
                 .contains(&TargetWorker::Workbuddy)
+        );
+
+        // P2-04: Session brand conflict check (match allowed, conflict rejected, unknown allowed).
+        let (_, t_brand) = rt
+            .submit_task(
+                &principal,
+                serde_json::from_value::<AgentTaskSubmitRequest>(json!({
+                    "title": "session brand check",
+                    "goal": "reject conflicting worker_kind",
+                    "root": "work",
+                    "cwd": "repo",
+                    "acceptance_criteria": ["ok"],
+                    "out_of_scope": ["no"],
+                    "require_plan_review": false,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "mcp-p3b-brand"
+                }))
+                .unwrap(),
+                "local",
+            )
+            .unwrap();
+        let conflict_err = dispatch_tool_with_session(
+            &rt,
+            "muselink_claim_task",
+            json!({
+                "task_id": t_brand.task_id,
+                "worker_kind": "claude",
+                "worker_id": "w-conflict"
+            }),
+            Some(TargetWorker::Codex),
+        )
+        .unwrap_err();
+        assert!(
+            conflict_err.contains("conflicts with connected MCP session client"),
+            "{conflict_err}"
+        );
+        assert!(
+            dispatch_tool_with_session(
+                &rt,
+                "muselink_claim_task",
+                json!({
+                    "task_id": t_brand.task_id,
+                    "worker_kind": "codex",
+                    "worker_id": "w-match"
+                }),
+                Some(TargetWorker::Codex),
+            )
+            .is_ok()
+        );
+        let (_, t_unknown) = rt
+            .submit_task(
+                &principal,
+                serde_json::from_value::<AgentTaskSubmitRequest>(json!({
+                    "title": "unknown session allowed",
+                    "goal": "allow when session brand is None",
+                    "root": "work",
+                    "cwd": "repo",
+                    "acceptance_criteria": ["ok"],
+                    "out_of_scope": ["no"],
+                    "require_plan_review": false,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "mcp-p3b-unknown"
+                }))
+                .unwrap(),
+                "local",
+            )
+            .unwrap();
+        assert!(
+            dispatch_tool_with_session(
+                &rt,
+                "muselink_claim_task",
+                json!({
+                    "task_id": t_unknown.task_id,
+                    "worker_kind": "workbuddy",
+                    "worker_id": "w-unknown"
+                }),
+                None,
+            )
+            .is_ok()
+        );
+
+        // P2-03: Full session sequence with untrusted UA `private-dsh-proxy/1.0` must NOT promote capability eligibility.
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let auth = format!("Bearer {secret}");
+        let app = router(mcp_state);
+        let send_json = |sid: Option<String>, payload: Value| {
+            let app = app.clone();
+            let auth = auth.clone();
+            async move {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::USER_AGENT, "private-dsh-proxy/1.0");
+                if let Some(s) = sid {
+                    builder = builder.header(MCP_SESSION_HEADER, s);
+                }
+                app.oneshot(
+                    builder
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let init_resp = send_json(
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        )
+        .await;
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let sid = init_resp
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = send_json(
+            Some(sid.clone()),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+        let _ = send_json(
+            Some(sid.clone()),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+        )
+        .await;
+        let _ = send_json(
+            Some(sid),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        )
+        .await;
+        assert!(
+            !rt.connected_mcp_workers().contains(&TargetWorker::Dsh),
+            "untrusted UA session must never gain capability_eligible across notifications/ping/tools/list"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

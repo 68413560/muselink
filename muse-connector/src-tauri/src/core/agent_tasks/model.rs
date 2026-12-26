@@ -96,10 +96,8 @@ impl EffectivePolicy {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BatchAcceptItem {
     pub task_id: String,
-    #[serde(default)]
-    pub expected_space_id: Option<String>,
-    #[serde(default)]
-    pub expected_change_seq: Option<u64>,
+    pub expected_space_id: String,
+    pub expected_change_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1371,6 +1369,8 @@ pub struct ConnectedMcpClient {
     pub worker_kind: Option<String>,
     #[serde(skip)]
     pub capability_eligible: bool,
+    #[serde(skip)]
+    pub last_trusted_seen_at: Option<String>,
     pub first_seen_at: String,
     pub last_seen_at: String,
     pub request_count: u64,

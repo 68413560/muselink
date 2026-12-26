@@ -162,6 +162,7 @@
       errAgentTasksUnavailable: "目标电脑未开启本机 Agent 协作功能。",
       errTaskOrSpaceArchived: "该任务或所属空间已归档，无法继续确认。",
       errTaskApprovalConflict: "任务状态已变化，请刷新后重试。",
+      errFullGrantConflict: "已有其他 Muse 开启了完全放行，请先撤销后再开启。",
       errTaskBusy: "任务正忙，请稍后重试。",
       errInternalError: "目标电脑处理失败，请在桌面端查看日志后重试。",
       errInvalidRequest: "请求参数无效，请刷新页面后重试。",
@@ -407,6 +408,7 @@
       errAgentTasksUnavailable: "Local Agent collaboration is turned off on the target PC.",
       errTaskOrSpaceArchived: "This task or its space is archived and can no longer be confirmed.",
       errTaskApprovalConflict: "The task state changed. Refresh and try again.",
+      errFullGrantConflict: "Another Muse already has an active Full grant. Revoke it first.",
       errTaskBusy: "The task is busy. Try again shortly.",
       errInternalError: "Could not complete this action on the target PC. Check desktop logs and retry.",
       errInvalidRequest: "The request was invalid. Refresh the page and try again.",
@@ -652,6 +654,7 @@
       errAgentTasksUnavailable: "対象 PC でローカル Agent 連携が無効になっています。",
       errTaskOrSpaceArchived: "このタスクまたはスペースはアーカイブ済みのため確認できません。",
       errTaskApprovalConflict: "タスクの状態が変更されました。更新してから再試行してください。",
+      errFullGrantConflict: "別の Muse で完全自動承認が有効です。先に取り消してください。",
       errTaskBusy: "タスクを処理中です。しばらくしてから再試行してください。",
       errInternalError: "対象 PC で処理できませんでした。デスクトップのログを確認して再試行してください。",
       errInvalidRequest: "リクエストが無効です。ページを更新して再試行してください。",
@@ -897,6 +900,7 @@
       errAgentTasksUnavailable: "대상 PC에서 로컬 Agent 협업 기능이 꺼져 있습니다.",
       errTaskOrSpaceArchived: "이 작업 또는 스페이스가 보관되어 확인할 수 없습니다.",
       errTaskApprovalConflict: "작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요.",
+      errFullGrantConflict: "다른 Muse에 전체 허용이 이미 활성화되어 있습니다. 먼저 회수하세요.",
       errTaskBusy: "작업이 처리 중입니다. 잠시 후 다시 시도하세요.",
       errInternalError: "대상 PC에서 처리하지 못했습니다. 데스크톱 로그를 확인한 뒤 다시 시도하세요.",
       errInvalidRequest: "요청이 올바르지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요.",
@@ -1302,6 +1306,8 @@
         return d.errTaskOrSpaceArchived;
       case "task_approval_conflict":
         return d.errTaskApprovalConflict;
+      case "full_grant_conflict":
+        return d.errFullGrantConflict;
       case "task_busy":
         return d.errTaskBusy;
       case "internal_error":
@@ -3047,18 +3053,29 @@
   let modalPreserveConflictError = false;
   let modalSubmitting = false;
   let modalGeneration = 0;
+  function resolveExposureChannel() {
+    var raw = appState && appState.exposure_channel;
+    if (
+      raw === "cloudflare_named" ||
+      raw === "tailscale_funnel" ||
+      raw === "tailscale_serve" ||
+      raw === "local"
+    ) {
+      return raw;
+    }
+    var exp = appState && appState.exposure;
+    if (exp === "tailnet") return "tailscale_serve";
+    if (exp === "local") return "local";
+    return "public";
+  }
+
   function updateModalCopy(fromPoll) {
     const d = t();
     const isFull = modalTier === "full";
     const selectedIds = getSelectedGrantTokenIds();
     if (isFull && selectedIds.length > 1) selectedIds.length = 0;
     modalSelectedTokens = new Set(selectedIds);
-    const exposureChannel = (appState && appState.exposure_channel)
-      || ((appState && appState.exposure) === "tailnet"
-        ? "tailscale_serve"
-        : (appState && appState.exposure) === "local"
-          ? "local"
-          : "public");
+    const exposureChannel = resolveExposureChannel();
     const intent = JSON.stringify([
       expectedGrants(selectedIds),
       modalTier,
@@ -3138,12 +3155,7 @@
     const exposureCallout = $("tm-exposure-callout");
     exposureCallout.classList.toggle("hidden", !isFull);
     if (isFull) {
-      const channel = (appState && appState.exposure_channel)
-        || ((appState && appState.exposure) === "tailnet"
-          ? "tailscale_serve"
-          : (appState && appState.exposure) === "local"
-            ? "local"
-            : "public");
+      const channel = exposureChannel;
       const isPublic = channel === "public" || channel === "cloudflare_named" || channel === "tailscale_funnel";
       exposureCallout.className = `exposure-callout ${isPublic ? "exposure-callout-public" : "exposure-callout-tailnet"}`;
       $("tm-exposure-title").textContent = channel === "cloudflare_named"

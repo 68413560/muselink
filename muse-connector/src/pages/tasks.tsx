@@ -312,7 +312,7 @@ export default function TasksPage({
   } | null>(null);
   const [batchAcceptDialog, setBatchAcceptDialog] = useState<{
     spaceId: string;
-    selected: Record<string, { spaceId: string; lastChangeSeq: number | null }>;
+    selected: Record<string, { spaceId: string; lastChangeSeq: number }>;
     changedNotice: boolean;
     submitting: boolean;
   } | null>(null);
@@ -1189,13 +1189,18 @@ export default function TasksPage({
     [canvasTasks],
   );
   const openBatchAcceptDialog = () => {
-    const selected: Record<string, { spaceId: string; lastChangeSeq: number | null }> = {};
+    const selected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
     for (const item of awaitingReviewTasksInSpace) {
       const warnings = item.latest_result?.git_evidence?.drift_warnings;
-      if (item.latest_result && Array.isArray(warnings) && warnings.length === 0) {
+      if (
+        item.latest_result &&
+        Array.isArray(warnings) &&
+        warnings.length === 0 &&
+        typeof item.last_change_seq === "number"
+      ) {
         selected[item.task_id] = {
           spaceId: item.space_id,
-          lastChangeSeq: item.last_change_seq ?? null,
+          lastChangeSeq: item.last_change_seq,
         };
       }
     }
@@ -1211,11 +1216,10 @@ export default function TasksPage({
     const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
     const entries = Object.entries(batchAcceptDialog.selected);
     let pruned = false;
-    const nextSelected: Record<string, { spaceId: string; lastChangeSeq: number | null }> = {};
+    const nextSelected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
     for (const [taskId, snap] of entries) {
       const cur = currentById.get(taskId);
-      const curSeq = cur?.last_change_seq ?? null;
-      if (cur && cur.space_id === snap.spaceId && curSeq === snap.lastChangeSeq) {
+      if (cur && cur.space_id === snap.spaceId && cur.last_change_seq === snap.lastChangeSeq) {
         nextSelected[taskId] = snap;
       } else {
         pruned = true;
@@ -1269,9 +1273,15 @@ export default function TasksPage({
         const accepted = res.data.accepted_ids.length;
         const skipped = res.data.skipped.length;
         if (skipped > 0) {
-          const reasonSummary = Array.from(
-            new Set(res.data.skipped.map((s) => formatSkipReason(s.reason))),
-          ).join(" / ");
+          const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
+          const detailed = res.data.skipped.slice(0, 3).map((s) => {
+            const name = titleById.get(s.task_id) ?? s.task_id;
+            return `${name}（${formatSkipReason(s.reason)}）`;
+          });
+          const reasonSummary =
+            res.data.skipped.length > 3
+              ? `${detailed.join(" / ")} …`
+              : detailed.join(" / ");
           if (accepted === 0) {
             toast.warning(t("未能验收所选任务（跳过 {0} 条：{1}）", skipped, reasonSummary));
           } else {
@@ -2037,6 +2047,7 @@ export default function TasksPage({
                     item.task_id,
                   );
                   const missingResult = !item.latest_result;
+                  const missingSeq = typeof item.last_change_seq !== "number";
                   const hasDrift =
                     (item.latest_result?.git_evidence?.drift_warnings?.length ?? 0) > 0;
                   return (
@@ -2048,17 +2059,17 @@ export default function TasksPage({
                         <input
                           type="checkbox"
                           checked={checked}
-                          disabled={batchAcceptDialog.submitting}
+                          disabled={batchAcceptDialog.submitting || missingSeq}
                           onChange={() =>
                             setBatchAcceptDialog((prev) => {
-                              if (!prev) return null;
+                              if (!prev || typeof item.last_change_seq !== "number") return prev;
                               const next = { ...prev.selected };
                               if (Object.prototype.hasOwnProperty.call(next, item.task_id)) {
                                 delete next[item.task_id];
                               } else {
                                 next[item.task_id] = {
                                   spaceId: item.space_id,
-                                  lastChangeSeq: item.last_change_seq ?? null,
+                                  lastChangeSeq: item.last_change_seq,
                                 };
                               }
                               return { ...prev, selected: next };
@@ -2070,7 +2081,11 @@ export default function TasksPage({
                           {item.spec.title}
                         </span>
                       </div>
-                      {missingResult ? (
+                      {missingSeq ? (
+                        <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                          {t("缺少版本序号")}
+                        </Badge>
+                      ) : missingResult ? (
                         <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
                           {t("缺少交付结果")}
                         </Badge>

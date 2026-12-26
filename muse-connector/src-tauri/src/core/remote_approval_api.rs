@@ -334,7 +334,7 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
                     "MuseLink".to_owned(),
                     "zh-CN".to_owned(),
                     "local".to_owned(),
-                    "tailscale_serve".to_owned(),
+                    "local".to_owned(),
                     state.exec().is_some_and(|e| e.is_enabled()),
                 ),
             };
@@ -1111,6 +1111,10 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
         Err(msg) if msg == super::exec_runtime::ERR_GRANT_CHANGED => {
             json_response(StatusCode::CONFLICT, json!({"error": msg}))
         }
+        Err(msg) if msg == super::exec_runtime::full_single_token_error() => json_response(
+            StatusCode::CONFLICT,
+            json!({"error": "full_grant_conflict"}),
+        ),
         Err(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg})),
     }
 }

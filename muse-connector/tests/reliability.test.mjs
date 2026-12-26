@@ -2348,6 +2348,13 @@ test("Issue #74: remote Full tier allows 1-3 days with exposure callout and bloc
   assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailscale Funnel"));
   await update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
   assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailnet"));
+  // P2-09: unknown exposure_channel falls back conservatively to legacy exposure="public" (never "local").
+  await update({ exposure: "public", exposure_channel: "unknown_future_channel" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("公网 HTTPS"));
+  await update({ exposure: "local", exposure_channel: "local" });
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  // Return to public for remaining validation assertions.
+  await update({ exposure: "public", exposure_channel: "cloudflare_named" });
   await daysInput.fill("4");
   await page.locator("#tm-preset-900").click();
   await page.locator("#tm-custom-days-btn").click();
@@ -2379,9 +2386,45 @@ test("Issue #74: desktop Full tier allows 1-3 days with exposure callout and rej
   assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
   await page.locator('[data-slot="exposure-callout"]').waitFor({ state: "visible" });
   assert.ok((await page.locator('[data-slot="exposure-callout"]').textContent()).includes("Cloudflare"));
+  // P2-09: switching desktop providerKind resets acknowledged checkbox.
   await daysInput.fill("3");
   assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
   assert.ok((await page.locator("#long-duration-label").textContent()).includes("24 小时"));
+  const ackBox = page.locator('[role="dialog"] input[type=checkbox]:not([name])');
+  await ackBox.check();
+  assert.equal(await ackBox.isChecked(), true);
+  await page.evaluate(() => window.renderQA({ desktop: { exec_enabled: true, provider: { kind: "tailscale" } } }));
+  assert.equal(await ackBox.isChecked(), false);
+});
+
+test("B-01: remote approval console localizes full_grant_conflict across all four languages", async t => {
+  const cases = [
+    ["zh-CN", "已有其他 Muse 开启了完全放行"],
+    ["en", "Another Muse already has an active Full grant"],
+    ["ja", "別の Muse で完全自動承認が有効です"],
+    ["ko", "다른 Muse에 전체 허용이 이미 활성화되어 있습니다"],
+  ];
+  for (const [locale, expected] of cases) {
+    const {page} = await setup(t, true, { language: locale, run_id: "r1", has_pin: false });
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.endsWith("/timed-grants") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: "full_grant_conflict" }, { status: 409 }));
+        }
+        return original(path, options);
+      };
+    });
+    await page.locator("#timed-switch").click();
+    await page.locator("#tm-tier-full").click();
+    await page.locator("#tm-ack-checkbox").check();
+    await page.waitForFunction(() => !document.getElementById("tm-confirm-btn").disabled, null, { timeout: 10000 });
+    await page.locator("#tm-confirm-btn").click();
+    await page.locator("#tm-error").waitFor({ state: "visible" });
+    const msg = await page.locator("#tm-error").textContent();
+    assert.ok(msg && msg.includes(expected), `[${locale}] expected "${expected}", got "${msg}"`);
+    await page.close();
+  }
 });
 
 test("Phase 3: batch accept dialog preselects only clean delivered tasks and prunes stale snapshots", async t => {
@@ -2443,6 +2486,17 @@ test("Phase 3: batch accept dialog preselects only clean delivered tasks and pru
   dialog = page.getByRole("dialog");
   assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
   await dialog.getByText("缺少交付结果").waitFor();
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 2b. Missing version sequence -> checkbox disabled & warning badge visible.
+  const noSeqTask = { ...mkReviewTask("tsk_ba_ns", "No Seq", 13, mkResult("tsk_ba_ns", [])), last_change_seq: undefined };
+  await update({ taskRows: [drift1, noSeqTask] });
+  await page.evaluate(() => window.emitTasksChanged(25));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByText("缺少版本序号").waitFor();
+  assert.equal(await dialog.locator('input[type="checkbox"]').nth(1).isDisabled(), true);
   await dialog.getByRole("button", { name: "取消" }).click();
 
   // 3. Drift + clean -> only clean preselected; bumping last_change_seq prunes & shows notice.

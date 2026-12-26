@@ -585,11 +585,17 @@ impl ServiceController {
         {
             let weak_check = Arc::downgrade(&controller);
             controller.cli_runner.set_post_exit_check(Arc::new(
-                move |task_id, tool, output_tail| {
+                move |task_id, run_id, tool, output_tail| {
                     let ctrl = weak_check.upgrade()?;
-                    if ctrl.agent_tasks.is_task_still_queued(task_id) {
+                    if ctrl
+                        .agent_tasks
+                        .is_task_still_queued_for_run(task_id, run_id)
+                    {
                         Some(diagnose_unclaimed_zero_exit(tool, output_tail))
-                    } else if ctrl.agent_tasks.is_task_claimed_without_submission(task_id) {
+                    } else if ctrl
+                        .agent_tasks
+                        .is_task_claimed_without_submission_for_run(task_id, run_id)
+                    {
                         diagnose_claimed_stalled_zero_exit(tool, output_tail)
                     } else {
                         None
@@ -3464,7 +3470,8 @@ impl ServiceController {
             &task.spec.title,
             &cwd_display,
             task.previous_attempt.is_some(),
-            task.effective_require_plan_review,
+            task.effective_require_plan_review
+                && task.plan.as_ref().is_none_or(|p| p.approved != Some(true)),
         );
         let run_timeout = Duration::from_secs(task.spec.timeout_sec.clamp(60, 7200));
         let view = self.cli_runner.start_selected(
@@ -12804,30 +12811,42 @@ mod tests {
             )
             .unwrap();
         let task_id2 = created2.1.task_id;
-        ctrl.agent_tasks
-            .claim_task(
-                &task_id2,
-                WorkerIdentity {
-                    worker_kind: "antigravity".into(),
-                    worker_id: "agy-test-1".into(),
-                    worker_name: Some("Antigravity".into()),
-                    worker_session_id: None,
-                    external_ref: None,
-                    identity_verified: false,
-                    identity_source: "self_reported".into(),
-                },
-                None,
-            )
-            .unwrap();
-        assert!(
-            ctrl.agent_tasks
-                .is_task_claimed_without_submission(&task_id2)
-        );
-
+        let tasks_for_claim = ctrl.agent_tasks.clone();
+        let claim_task_id2 = task_id2.clone();
         ctrl.cli_runner
-            .start_run_with_timeout(
-                task_id2.clone(),
-                LocalCliTool::Antigravity,
+            .set_before_spawn_hook_for_test(Arc::new(move || {
+                let run_id = tasks_for_claim.executions(&claim_task_id2)[0]
+                    .run_id
+                    .clone();
+                tasks_for_claim
+                    .claim_with_run(
+                        &claim_task_id2,
+                        WorkerIdentity {
+                            worker_kind: "antigravity".into(),
+                            worker_id: "agy-test-1".into(),
+                            worker_name: Some("Antigravity".into()),
+                            worker_session_id: None,
+                            external_ref: None,
+                            identity_verified: false,
+                            identity_source: "self_reported".into(),
+                        },
+                        None,
+                        Some(&run_id),
+                    )
+                    .unwrap();
+            }));
+        ctrl.cli_runner
+            .set_verifying_timeout_for_test(Duration::from_millis(200));
+        let res2 = ctrl
+            .cli_runner
+            .reserve_manual(&task_id2, LocalCliTool::Antigravity, 0)
+            .unwrap();
+        ctrl.cli_runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res2,
+                || Ok(()),
                 work_dir.clone(),
                 "continue".into(),
                 CliPermissionMode::WorkspaceAuto,
@@ -13531,9 +13550,73 @@ mod tests {
             ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run1_id),
             crate::core::agent_tasks::runtime::ZeroExitDeliveryState::NotDelivered
         );
+        assert!(
+            !ctrl
+                .agent_tasks
+                .is_task_still_queued_for_run(&id_x, &run1_id),
+            "old run must never diagnose as unclaimed queued after requeue"
+        );
         assert_eq!(
             ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run2_id),
             crate::core::agent_tasks::runtime::ZeroExitDeliveryState::Delivered
+        );
+
+        // 4. P2-02: Real in-window delivery AFTER entering `verifying` with Antigravity stderr soft-deny -> completed.
+        let id_win = p2_queue(&ctrl, &p, None, false);
+        let tasks = ctrl.agent_tasks.clone();
+        let claim_win = id_win.clone();
+        runner.set_verifying_timeout_for_test(Duration::from_secs(3));
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let run_id = tasks.executions(&claim_win)[0].run_id.clone();
+            tasks
+                .claim_with_run(&claim_win, worker_for("agy-win"), None, Some(&run_id))
+                .unwrap();
+        }));
+        let res = runner.reserve_manual(&id_win, tool, 0).unwrap();
+        runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res,
+                || Ok(()),
+                cwd.clone(),
+                "agy-win".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let win_view = || {
+            runner
+                .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                .runs
+                .into_iter()
+                .find(|v| v.task_id == id_win)
+                .unwrap()
+        };
+        p2_wait(&ctrl, || win_view().state == "verifying").await;
+        ctrl.agent_tasks
+            .submit_result(
+                &id_win,
+                "agy-win",
+                ResultSubmitInput {
+                    summary: "delivered during verifying".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+        let done_view = win_view();
+        assert_eq!(done_view.state, "completed", "{done_view:?}");
+        assert!(done_view.error.is_none(), "{done_view:?}");
+        assert_eq!(ctrl.agent_tasks.executions(&id_win)[0].outcome, "completed");
+
+        // 5. P1-06: Delivered run that is later cancelled or requeued resolves NotDelivered.
+        ctrl.agent_tasks
+            .cancel_task(None, "desktop:local", &id_x, Some("cancel after delivery"))
+            .unwrap();
+        assert_eq!(
+            ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run2_id),
+            crate::core::agent_tasks::runtime::ZeroExitDeliveryState::NotDelivered
         );
         p2_finish(&ctrl).await;
     }

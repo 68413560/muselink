@@ -90,7 +90,7 @@ pub(crate) enum TimedRevokeTarget<'a> {
     All,
 }
 
-fn full_single_token_error() -> String {
+pub(crate) fn full_single_token_error() -> String {
     crate::profile::msg(
         "完全放行仅支持逐个 Muse 令牌单独开启",
         "Full auto-approve can only be enabled for one Muse token at a time",
