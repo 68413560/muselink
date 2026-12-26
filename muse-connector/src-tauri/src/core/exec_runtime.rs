@@ -99,6 +99,15 @@ pub(crate) fn full_single_token_error() -> String {
     )
 }
 
+pub(crate) fn full_other_token_active_error() -> String {
+    crate::profile::msg(
+        "已有其他 Muse 开启了完全放行，请先撤销后再开启",
+        "Another Muse already has an active Full grant. Revoke it first.",
+        "別の Muse で完全自動承認が有効です。先に取り消してください",
+        "다른 Muse에 전체 허용이 이미 활성화되어 있습니다. 먼저 회수하세요",
+    )
+}
+
 impl TimedGrantTier {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -1511,7 +1520,7 @@ impl ExecRuntime {
                 drop(state);
                 drop(access_guard);
                 self.finish_prune(outcome);
-                return Err(full_single_token_error());
+                return Err(full_other_token_active_error());
             }
             let created_at = now_iso();
             let expires_at = now + delta;
@@ -3442,7 +3451,7 @@ mod tests {
         let first = &outcomes[winner].as_ref().unwrap()[0];
         assert_eq!(
             outcomes[other].as_ref().unwrap_err(),
-            &full_single_token_error()
+            &full_other_token_active_error()
         );
         assert_eq!(exec.active_timed_grants().len(), 1);
         let renewal = grant(
@@ -3461,7 +3470,7 @@ mod tests {
                 Some(sandbox[0].grant_id.clone()),
             )
         };
-        assert_eq!(promote().unwrap_err(), full_single_token_error());
+        assert_eq!(promote().unwrap_err(), full_other_token_active_error());
         exec.expire_timed_for_test(&ids[winner]);
         assert_eq!(promote().unwrap()[0].tier, TimedGrantTier::Full);
         assert_eq!(exec.active_timed_grants().len(), 1);

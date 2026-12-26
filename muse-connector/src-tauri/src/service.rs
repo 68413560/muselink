@@ -4655,20 +4655,12 @@ impl ServiceController {
         self.desktop.read().unwrap().language.code()
     }
 
-    pub(crate) fn exposure_mode(&self) -> &'static str {
+    pub(crate) fn exposure_info(&self) -> (&'static str, &'static str) {
         let provider = self.desktop.read().unwrap().provider.kind.clone();
         match provider {
-            ProviderKind::TailscaleServe => "tailnet",
-            ProviderKind::Tailscale | ProviderKind::CloudflareNamed => "public",
-        }
-    }
-
-    pub(crate) fn exposure_channel(&self) -> &'static str {
-        let provider = self.desktop.read().unwrap().provider.kind.clone();
-        match provider {
-            ProviderKind::TailscaleServe => "tailscale_serve",
-            ProviderKind::Tailscale => "tailscale_funnel",
-            ProviderKind::CloudflareNamed => "cloudflare_named",
+            ProviderKind::TailscaleServe => ("tailnet", "tailscale_serve"),
+            ProviderKind::Tailscale => ("public", "tailscale_funnel"),
+            ProviderKind::CloudflareNamed => ("public", "cloudflare_named"),
         }
     }
 
@@ -13530,6 +13522,17 @@ mod tests {
             .unwrap();
         let run2 = crate::core::cli_model::Execution::new(tool, Default::default(), &cwd, &[], &[]);
         let run2_id = run2.run_id.clone();
+        assert_eq!(
+            ctrl.agent_tasks.get_task_detail(&id_x).unwrap().status,
+            crate::core::agent_tasks::AgentTaskStatus::Queued,
+            "task must be Queued right after requeue"
+        );
+        assert!(
+            !ctrl
+                .agent_tasks
+                .is_task_still_queued_for_run(&id_x, &run1_id),
+            "old run must never diagnose as unclaimed queued right after requeue while task is Queued"
+        );
         ctrl.agent_tasks
             .record_execution(&id_x, run2, None)
             .unwrap();

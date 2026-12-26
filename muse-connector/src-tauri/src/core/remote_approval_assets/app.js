@@ -162,6 +162,7 @@
       errAgentTasksUnavailable: "目标电脑未开启本机 Agent 协作功能。",
       errTaskOrSpaceArchived: "该任务或所属空间已归档，无法继续确认。",
       errTaskApprovalConflict: "任务状态已变化，请刷新后重试。",
+      errFullSingleTokenOnly: "完全放行仅支持逐个 Muse 令牌单独开启。",
       errFullGrantConflict: "已有其他 Muse 开启了完全放行，请先撤销后再开启。",
       errTaskBusy: "任务正忙，请稍后重试。",
       errInternalError: "目标电脑处理失败，请在桌面端查看日志后重试。",
@@ -408,6 +409,7 @@
       errAgentTasksUnavailable: "Local Agent collaboration is turned off on the target PC.",
       errTaskOrSpaceArchived: "This task or its space is archived and can no longer be confirmed.",
       errTaskApprovalConflict: "The task state changed. Refresh and try again.",
+      errFullSingleTokenOnly: "Full auto-approve can only be enabled for one Muse token at a time.",
       errFullGrantConflict: "Another Muse already has an active Full grant. Revoke it first.",
       errTaskBusy: "The task is busy. Try again shortly.",
       errInternalError: "Could not complete this action on the target PC. Check desktop logs and retry.",
@@ -654,6 +656,7 @@
       errAgentTasksUnavailable: "対象 PC でローカル Agent 連携が無効になっています。",
       errTaskOrSpaceArchived: "このタスクまたはスペースはアーカイブ済みのため確認できません。",
       errTaskApprovalConflict: "タスクの状態が変更されました。更新してから再試行してください。",
+      errFullSingleTokenOnly: "完全自動承認は Muse トークンごとに 1 つずつ有効にしてください。",
       errFullGrantConflict: "別の Muse で完全自動承認が有効です。先に取り消してください。",
       errTaskBusy: "タスクを処理中です。しばらくしてから再試行してください。",
       errInternalError: "対象 PC で処理できませんでした。デスクトップのログを確認して再試行してください。",
@@ -900,6 +903,7 @@
       errAgentTasksUnavailable: "대상 PC에서 로컬 Agent 협업 기능이 꺼져 있습니다.",
       errTaskOrSpaceArchived: "이 작업 또는 스페이스가 보관되어 확인할 수 없습니다.",
       errTaskApprovalConflict: "작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요.",
+      errFullSingleTokenOnly: "전체 허용은 Muse 토큰 하나씩만 활성화할 수 있습니다.",
       errFullGrantConflict: "다른 Muse에 전체 허용이 이미 활성화되어 있습니다. 먼저 회수하세요.",
       errTaskBusy: "작업이 처리 중입니다. 잠시 후 다시 시도하세요.",
       errInternalError: "대상 PC에서 처리하지 못했습니다. 데스크톱 로그를 확인한 뒤 다시 시도하세요.",
@@ -1306,6 +1310,8 @@
         return d.errTaskOrSpaceArchived;
       case "task_approval_conflict":
         return d.errTaskApprovalConflict;
+      case "full_single_token_only":
+        return d.errFullSingleTokenOnly;
       case "full_grant_conflict":
         return d.errFullGrantConflict;
       case "task_busy":

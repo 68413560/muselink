@@ -2163,6 +2163,14 @@ impl CliRunner {
                 },
             );
         }
+        let mut slot_guard = RunSlotGuard {
+            inner: self.inner.clone(),
+            on_change: self.on_change.clone(),
+            on_finished: self.on_finished.clone(),
+            task_id: task_id.clone(),
+            run_id: String::new(),
+            armed: true,
+        };
         drop(route);
         (self.on_change)();
 
@@ -2207,14 +2215,6 @@ impl CliRunner {
             }
         }
 
-        let mut slot_guard = RunSlotGuard {
-            inner: self.inner.clone(),
-            on_change: self.on_change.clone(),
-            on_finished: self.on_finished.clone(),
-            task_id: task_id.clone(),
-            run_id: String::new(),
-            armed: true,
-        };
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
         slot_guard.run_id = execution.run_id.clone();
         {
@@ -5444,5 +5444,82 @@ mod tests {
             .unwrap();
         assert_eq!(view.state, "stopped");
         assert!(view.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn p2_01_start_selected_releases_slot_when_on_change_panics_synchronously() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let base =
+            std::env::temp_dir().join(format!("ml-p201-sync-{}", crate::core::token::generate()));
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mock_cli = write_test_script(
+            &base,
+            "mock-claude",
+            "@echo off\r\nexit /b 0\r\n",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let should_panic = Arc::new(AtomicBool::new(false));
+        let should_panic_cb = should_panic.clone();
+        let runner = CliRunner::new(
+            BTreeMap::from([(
+                LocalCliTool::Claude,
+                mock_cli.to_string_lossy().into_owned(),
+            )]),
+            Arc::new(move || {
+                if should_panic_cb.swap(false, Ordering::SeqCst) {
+                    panic!("simulated sync on_change panic right after active.insert");
+                }
+            }),
+        );
+        let _ = runner.detected_tools();
+
+        // First launch panics inside `(self.on_change)()` immediately after `active.insert`.
+        let res1 = runner
+            .reserve_manual("tsk_sync_1", LocalCliTool::Claude, 0)
+            .unwrap();
+        should_panic.store(true, Ordering::SeqCst);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runner.start_selected(
+                Selection::default(),
+                Ledger::new(),
+                res1,
+                || Ok(()),
+                work.clone(),
+                "hello".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+        }));
+        assert!(panicked.is_err(), "expected synchronous panic");
+        assert_eq!(
+            runner.active_and_reserved_count(),
+            0,
+            "RunSlotGuard must free active slot on synchronous panic before Execution::new"
+        );
+
+        // Subsequent launch must succeed cleanly with no stranded slot.
+        let res2 = runner
+            .reserve_manual("tsk_sync_2", LocalCliTool::Claude, 0)
+            .unwrap();
+        let started = runner
+            .start_selected(
+                Selection::default(),
+                Ledger::new(),
+                res2,
+                || Ok(()),
+                work,
+                "hello".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(started.task_id, "tsk_sync_2");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.active_and_reserved_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runner.active_and_reserved_count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

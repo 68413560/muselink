@@ -2427,6 +2427,37 @@ test("B-01: remote approval console localizes full_grant_conflict across all fou
   }
 });
 
+test("C-01: remote approval console localizes full_single_token_only distinctly from full_grant_conflict", async t => {
+  const cases = [
+    ["zh-CN", "完全放行仅支持逐个 Muse 令牌单独开启", "已有其他 Muse 开启了完全放行"],
+    ["en", "only be enabled for one Muse token at a time", "Another Muse already has an active Full grant"],
+    ["ja", "Muse トークンごとに 1 つずつ有効にしてください", "別の Muse で完全自動承認が有効です"],
+    ["ko", "Muse 토큰 하나씩만 활성화할 수 있습니다", "다른 Muse에 전체 허용이 이미 활성화되어 있습니다"],
+  ];
+  for (const [locale, expected, forbidden] of cases) {
+    const {page} = await setup(t, true, { language: locale, run_id: "r1", has_pin: false });
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.endsWith("/timed-grants") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: "full_single_token_only" }, { status: 400 }));
+        }
+        return original(path, options);
+      };
+    });
+    await page.locator("#timed-switch").click();
+    await page.locator("#tm-tier-full").click();
+    await page.locator("#tm-ack-checkbox").check();
+    await page.waitForFunction(() => !document.getElementById("tm-confirm-btn").disabled, null, { timeout: 10000 });
+    await page.locator("#tm-confirm-btn").click();
+    await page.locator("#tm-error").waitFor({ state: "visible" });
+    const msg = await page.locator("#tm-error").textContent();
+    assert.ok(msg && msg.includes(expected), `[${locale}] expected "${expected}", got "${msg}"`);
+    assert.ok(!msg.includes(forbidden), `[${locale}] must not show conflict message: "${msg}"`);
+    await page.close();
+  }
+});
+
 test("Phase 3: batch accept dialog preselects only clean delivered tasks and prunes stale snapshots", async t => {
   const mkReviewTask = (id, title, seq, latestResult) => ({
     ...modelTask,
@@ -2523,6 +2554,45 @@ test("Phase 3: batch accept dialog preselects only clean delivered tasks and pru
     items: [{ task_id: "tsk_ba_c1", expected_space_id: "default", expected_change_seq: 21 }],
     note: null,
   });
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.getByText("tsk_ba_c1").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 4. P1-05: 4 skipped tasks including 2 identical titles -> dialog stays open and shows ALL task IDs and reasons.
+  const dup1 = mkReviewTask("t-dup-1", "Duplicate Task", 30, mkResult("t-dup-1", []));
+  const dup2 = mkReviewTask("t-dup-2", "Duplicate Task", 31, mkResult("t-dup-2", []));
+  const sk3 = mkReviewTask("t-3", "Third Task", 32, mkResult("t-3", []));
+  const sk4 = mkReviewTask("t-4", "Fourth Task", 33, mkResult("t-4", []));
+  await update({
+    taskRows: [dup1, dup2, sk3, sk4],
+    batchAcceptOutcome: {
+      accepted_ids: [],
+      skipped: [
+        { task_id: "t-dup-1", reason: "task_changed" },
+        { task_id: "t-dup-2", reason: "space_changed" },
+        { task_id: "t-3", reason: "not_awaiting_review" },
+        { task_id: "t-4", reason: "task_archived" },
+      ],
+    },
+  });
+  await page.evaluate(() => window.emitTasksChanged(30));
+  await page.getByRole("button", { name: "批量验收（4）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（4）" }).click();
+  const skippedList = dialog.getByTestId("batch-accept-skipped-list");
+  await skippedList.waitFor();
+  for (const [id, reason] of [
+    ["t-dup-1", "内容已更新"],
+    ["t-dup-2", "已移出原空间"],
+    ["t-3", "状态已变化"],
+    ["t-4", "已归档"],
+  ]) {
+    await skippedList.getByText(id).waitFor();
+    await skippedList.getByText(reason).waitFor();
+  }
+  assert.equal(await skippedList.getByText("Duplicate Task").count(), 2);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+  await dialog.waitFor({ state: "hidden" });
 });
 
 test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {

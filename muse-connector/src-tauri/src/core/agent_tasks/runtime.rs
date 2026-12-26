@@ -460,6 +460,8 @@ pub struct AgentTaskRuntime {
     before_requeue_commit: OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_execution_save: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    after_claim_phase1_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     changed: Condvar,
     events_tx: watch::Sender<u64>,
     audit: OnceLock<Arc<dyn TaskAuditSink>>,
@@ -551,7 +553,12 @@ fn resolve_client_target_worker(client: &ConnectedMcpClient) -> Option<TargetWor
         .worker_kind
         .as_deref()
         .and_then(infer_mcp_client_target_worker)
-        .or_else(|| infer_mcp_client_target_worker(&client.name))
+        .or_else(|| {
+            client
+                .capability_eligible
+                .then(|| infer_mcp_client_target_worker(&client.name))
+                .flatten()
+        })
 }
 
 fn collect_connected_mcp_workers(
@@ -559,9 +566,6 @@ fn collect_connected_mcp_workers(
 ) -> Vec<TargetWorker> {
     let mut set = std::collections::BTreeSet::new();
     for client in clients.values() {
-        if !client.capability_eligible {
-            continue;
-        }
         if let Some(target) = resolve_client_target_worker(client) {
             set.insert(target);
         }
@@ -604,9 +608,6 @@ fn collect_active_mcp_workers(
     }
     let mut set = std::collections::BTreeSet::new();
     for client in clients.values() {
-        if !client.capability_eligible {
-            continue;
-        }
         let Some(target) = resolve_client_target_worker(client) else {
             continue;
         };
@@ -741,6 +742,8 @@ impl AgentTaskRuntime {
             before_requeue_commit: OnceLock::new(),
             #[cfg(test)]
             before_execution_save: OnceLock::new(),
+            #[cfg(test)]
+            after_claim_phase1_hook: Mutex::new(None),
             changed: Condvar::new(),
             events_tx,
             audit: OnceLock::new(),
@@ -859,13 +862,22 @@ impl AgentTaskRuntime {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn backdate_mcp_client_for_test(&self, client_name: &str, ts: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(entry) = st.mcp_clients.values_mut().find(|c| c.name == client_name) {
+            entry.last_seen_at = ts.to_owned();
+            entry.last_trusted_seen_at = Some(ts.to_owned());
+        }
+    }
+
     pub fn record_mcp_client_activity_with_eligibility(
         &self,
         client_name: Option<&str>,
         client_version: Option<&str>,
         worker_kind: Option<&str>,
         is_tool_call: bool,
-        capability_eligible: bool,
+        name_capability_eligible: bool,
     ) {
         const MAX_TRACKED_MCP_CLIENTS: usize = 16;
         let now = now_iso();
@@ -885,6 +897,16 @@ impl AgentTaskRuntime {
         let cleaned_kind = worker_kind
             .map(|k| sanitize_single_line(k, 48))
             .filter(|k| !k.is_empty());
+        let name_is_trusted_target = name_capability_eligible
+            && cleaned_name
+                .as_deref()
+                .and_then(infer_mcp_client_target_worker)
+                .is_some();
+        let kind_is_trusted_target = cleaned_kind
+            .as_deref()
+            .and_then(infer_mcp_client_target_worker)
+            .is_some();
+        let trusted_activity = name_is_trusted_target || kind_is_trusted_target;
         let mut notify = false;
         {
             let mut st = self.state.lock().unwrap();
@@ -897,11 +919,11 @@ impl AgentTaskRuntime {
                 if let Some(entry) = st.mcp_clients.get_mut(&key) {
                     entry.last_seen_at = now.clone();
                     entry.request_count = entry.request_count.saturating_add(1);
-                    if capability_eligible {
-                        if !entry.capability_eligible {
-                            entry.capability_eligible = true;
-                            notify = true;
-                        }
+                    if name_capability_eligible && !entry.capability_eligible {
+                        entry.capability_eligible = true;
+                        notify = true;
+                    }
+                    if trusted_activity {
                         entry.last_trusted_seen_at = Some(now.clone());
                     }
                     if cleaned_version.is_some() && entry.version != cleaned_version {
@@ -932,8 +954,8 @@ impl AgentTaskRuntime {
                             name: name.clone(),
                             version: cleaned_version,
                             worker_kind: cleaned_kind,
-                            capability_eligible,
-                            last_trusted_seen_at: capability_eligible.then(|| now.clone()),
+                            capability_eligible: name_capability_eligible,
+                            last_trusted_seen_at: trusted_activity.then(|| now.clone()),
                             first_seen_at: now.clone(),
                             last_seen_at: now.clone(),
                             request_count: 1,
@@ -4196,24 +4218,37 @@ impl AgentTaskRuntime {
                     record.status
                 )));
             }
-            if let Some(expected) = record.effective_target_worker() {
-                if worker_target != Some(expected) {
-                    return Err(TaskError::Conflict(format!(
-                        "task is targeted to '{}'; current worker_kind '{}' is not eligible",
-                        expected.id(),
-                        worker.worker_kind
-                    )));
-                }
-                if let Some(id) = cli_run_id
-                    && !expected.as_managed_cli().is_some_and(|managed_tool| {
-                        record.cli_executions.last().is_some_and(|run| {
-                            run.run_id == id
-                                && run.tool == managed_tool
-                                && run.handoff == record.handoff_count
-                                && run.finished_at.is_none()
-                        })
-                    })
+            if let Some(expected) = record.effective_target_worker()
+                && worker_target != Some(expected)
+            {
+                return Err(TaskError::Conflict(format!(
+                    "task is targeted to '{}'; current worker_kind '{}' is not eligible",
+                    expected.id(),
+                    worker.worker_kind
+                )));
+            }
+            if let Some(id) = cli_run_id {
+                if record
+                    .effective_target_worker()
+                    .is_some_and(|w| w.as_managed_cli().is_none())
+                    || worker_target.is_some_and(|w| w.as_managed_cli().is_none())
                 {
+                    return Err(TaskError::Conflict(
+                        "cli_run_id does not match the current assignment".into(),
+                    ));
+                }
+                let expected_tool = record
+                    .effective_target_worker()
+                    .and_then(TargetWorker::as_managed_cli);
+                let matches_active_run = record.cli_executions.last().is_some_and(|run| {
+                    run.run_id == id
+                        && expected_tool
+                            .or(worker_tool)
+                            .is_none_or(|tool| run.tool == tool)
+                        && run.handoff == record.handoff_count
+                        && run.finished_at.is_none()
+                });
+                if !matches_active_run {
                     return Err(TaskError::Conflict(
                         "cli_run_id does not match the current assignment".into(),
                     ));
@@ -4277,6 +4312,11 @@ impl AgentTaskRuntime {
             }
             snapshot
         };
+
+        #[cfg(test)]
+        if let Some(hook) = self.after_claim_phase1_hook.lock().unwrap().clone() {
+            hook();
+        }
 
         // Phase 2: Prepare workspace (worktree or inplace), handoff dir & capture baseline outside lock.
         let handoff_dir = self
@@ -13977,6 +14017,158 @@ mod tests {
                 .connected_mcp_workers
                 .contains(&crate::core::cli_runner::TargetWorker::Windsurf),
             "desktop snapshot retains session MCP clients for manual reassignment UI"
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn p1_06_untargeted_cli_run_id_validates_unconditionally_and_preserves_phase1_claim() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mk_task = |idem: &str| {
+            let (_, created) = rt
+                .submit_task(
+                    &principal,
+                    AgentTaskSubmitRequest {
+                        target_worker: None,
+                        title: "Untargeted CLI race".into(),
+                        goal: "Validate cli_run_id unconditionally".into(),
+                        root: "work".into(),
+                        cwd: "repo".into(),
+                        acceptance_criteria: vec!["ok".into()],
+                        out_of_scope: vec!["none".into()],
+                        scope_paths: vec![],
+                        context_refs: vec![],
+                        instructions: None,
+                        require_plan_review: false,
+                        workspace_mode: Some(WorkspaceMode::Inplace),
+                        space: None,
+                        parent_task_id: None,
+                        depends_on: vec![],
+                        timeout_sec: Some(300),
+                        max_revisions: Some(1),
+                        idempotency_key: idem.into(),
+                    },
+                    "127.0.0.1",
+                )
+                .unwrap();
+            assert!(
+                rt.get_task_detail(&created.task_id)
+                    .unwrap()
+                    .effective_target_worker
+                    .is_none()
+            );
+            created.task_id
+        };
+        let worker = |id: &str| WorkerIdentity {
+            worker_kind: "codex".into(),
+            worker_id: id.into(),
+            worker_name: None,
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".into(),
+        };
+        let cwd = _project_dir.clone();
+
+        // Ordering A: process exits and writes finished_at BEFORE late claim_with_run(Some(run_id)).
+        let t_a = mk_task("idem-p106-a");
+        let run_a = crate::core::cli_model::Execution::new(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            Default::default(),
+            &cwd,
+            &[],
+            &[],
+        );
+        let run_a_id = run_a.run_id.clone();
+        rt.record_execution(&t_a, run_a.clone(), None).unwrap();
+        let mut run_a_finished = run_a;
+        run_a_finished.finished_at = Some(now_iso());
+        run_a_finished.outcome = "exited".into();
+        rt.record_execution(&t_a, run_a_finished, None).unwrap();
+
+        let err = rt
+            .claim_with_run(&t_a, worker("w-late-a"), None, Some(&run_a_id))
+            .unwrap_err();
+        assert!(matches!(err, TaskError::Conflict(_)), "{err:?}");
+        let detail_a = rt.get_task_detail(&t_a).unwrap();
+        assert_eq!(detail_a.status, AgentTaskStatus::Queued);
+        assert!(detail_a.worker.is_none());
+        assert!(!rt.executions(&t_a)[0].claimed);
+
+        // Claim-only worker_kind cannot claim a managed CLI cli_run_id either.
+        let t_co = mk_task("idem-p106-co");
+        let run_co = crate::core::cli_model::Execution::new(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            Default::default(),
+            &cwd,
+            &[],
+            &[],
+        );
+        let run_co_id = run_co.run_id.clone();
+        rt.record_execution(&t_co, run_co, None).unwrap();
+        let err_co = rt
+            .claim_with_run(
+                &t_co,
+                WorkerIdentity {
+                    worker_kind: "workbuddy".into(),
+                    worker_id: "w-wb".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+                Some(&run_co_id),
+            )
+            .unwrap_err();
+        assert!(matches!(err_co, TaskError::Conflict(_)), "{err_co:?}");
+        assert_eq!(
+            rt.get_task_detail(&t_co).unwrap().status,
+            AgentTaskStatus::Queued
+        );
+
+        // Ordering B: Phase 1 binds claimed=true, then CLI exits during Phase 2 prep before Phase 3.
+        let t_b = mk_task("idem-p106-b");
+        let run_b = crate::core::cli_model::Execution::new(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            Default::default(),
+            &cwd,
+            &[],
+            &[],
+        );
+        let run_b_id = run_b.run_id.clone();
+        rt.record_execution(&t_b, run_b.clone(), None).unwrap();
+        let rt_hook = rt.clone();
+        let t_b_hook = t_b.clone();
+        let run_b_hook = run_b;
+        *rt.after_claim_phase1_hook.lock().unwrap() = Some(Arc::new(move || {
+            let mut finished = run_b_hook.clone();
+            finished.finished_at = Some(now_iso());
+            finished.outcome = "exited".into();
+            rt_hook.record_execution(&t_b_hook, finished, None).unwrap();
+        }));
+        let claimed_b = rt
+            .claim_with_run(&t_b, worker("w-prep-b"), None, Some(&run_b_id))
+            .unwrap();
+        *rt.after_claim_phase1_hook.lock().unwrap() = None;
+        assert_eq!(claimed_b.status, AgentTaskStatus::Running);
+        let execs_b = rt.executions(&t_b);
+        assert_eq!(execs_b.len(), 1);
+        assert!(execs_b[0].claimed);
+        assert!(execs_b[0].finished_at.is_some());
+        assert_eq!(execs_b[0].worker_id.as_deref(), Some("w-prep-b"));
+        let detail_b = rt.get_task_detail(&t_b).unwrap();
+        assert!(crate::core::cli_model::interrupted(
+            detail_b.status,
+            detail_b.worker.as_ref(),
+            detail_b.handoff_count,
+            &execs_b,
+        ));
+        assert_eq!(
+            rt.zero_exit_delivery_state(&t_b, &run_b_id),
+            ZeroExitDeliveryState::ClaimedWaiting
         );
 
         let _ = std::fs::remove_dir_all(base);

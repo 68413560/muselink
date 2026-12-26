@@ -323,13 +323,16 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         let remote_snap = remote.map(|r| r.snapshot());
         let (host_name, language, exposure, exposure_channel, exec_enabled) =
             match state.controller() {
-                Some(ctrl) => (
-                    ctrl.remote_host_name(),
-                    ctrl.language_code().to_owned(),
-                    ctrl.exposure_mode().to_owned(),
-                    ctrl.exposure_channel().to_owned(),
-                    ctrl.exec_enabled(),
-                ),
+                Some(ctrl) => {
+                    let (exposure, exposure_channel) = ctrl.exposure_info();
+                    (
+                        ctrl.remote_host_name(),
+                        ctrl.language_code().to_owned(),
+                        exposure.to_owned(),
+                        exposure_channel.to_owned(),
+                        ctrl.exec_enabled(),
+                    )
+                }
                 None => (
                     "MuseLink".to_owned(),
                     "zh-CN".to_owned(),
@@ -1111,9 +1114,13 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
         Err(msg) if msg == super::exec_runtime::ERR_GRANT_CHANGED => {
             json_response(StatusCode::CONFLICT, json!({"error": msg}))
         }
-        Err(msg) if msg == super::exec_runtime::full_single_token_error() => json_response(
+        Err(msg) if msg == super::exec_runtime::full_other_token_active_error() => json_response(
             StatusCode::CONFLICT,
             json!({"error": "full_grant_conflict"}),
+        ),
+        Err(msg) if msg == super::exec_runtime::full_single_token_error() => json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "full_single_token_only"}),
         ),
         Err(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg})),
     }
@@ -1482,5 +1489,199 @@ mod tests {
             assert_eq!(s, expected_status);
             assert_eq!(c, expected_code);
         }
+    }
+
+    #[tokio::test]
+    async fn c01_timed_grants_distinguish_multi_token_400_from_active_conflict_409() {
+        use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::core::access_runtime::AccessRuntime;
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::api::{ApiOptions, BridgePaths};
+        use crate::core::config::BridgeConfig;
+        use crate::core::exec_runtime::ExecRuntime;
+        use crate::core::remote_approval::{RemoteApprovalMode, RemoteApprovalRuntime};
+        use crate::core::token;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+        use std::collections::BTreeMap;
+        use tower::ServiceExt;
+
+        let base = std::env::temp_dir().join(format!("ml-c01-{}", token::generate()));
+        let home = base.join("home");
+        let work = base.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let (access, err) = AccessRuntime::open(&RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        });
+        assert!(err.is_none());
+        access
+            .save_and_reconcile(
+                AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: BTreeMap::from([("work".into(), work)]),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                },
+                true,
+                || {},
+            )
+            .unwrap();
+        let tok_a = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "A".into(),
+                    scopes: AgentTokenScopes {
+                        read: true,
+                        write: true,
+                        search: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token
+            .id;
+        let tok_b = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "B".into(),
+                    scopes: AgentTokenScopes {
+                        read: true,
+                        write: true,
+                        search: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token
+            .id;
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        let (remote, remote_err) =
+            RemoteApprovalRuntime::open(&home, true, RemoteApprovalMode::RemotePreferred);
+        assert!(remote_err.is_none());
+        let pair = remote.create_pairing_code("Test Phone").unwrap();
+        let (device, cookie_secret) = remote
+            .redeem_pairing_code(&pair.code, Some("Test Phone"), Some("Test"), |_| {})
+            .unwrap();
+        let (state, _rx) = ApiState::new(
+            BridgeConfig::default(),
+            "legacy_tok".into(),
+            BridgePaths {
+                config: home.join("config.json"),
+                token: home.join("token.txt"),
+                audit: home.join("audit.log"),
+            },
+            ApiOptions::default(),
+        );
+        state.attach_access(access.clone());
+        state.attach_exec(exec.clone());
+        state.attach_remote_approval(remote);
+        let app = router(state);
+        let post_timed = |payload: Value| {
+            let app = app.clone();
+            let cookie = format!("{APPROVAL_COOKIE_NAME}={cookie_secret}");
+            let csrf = device.csrf_token.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/timed-grants")
+                        .header(header::HOST, "127.0.0.1:18790")
+                        .header(header::COOKIE, cookie)
+                        .header(APPROVAL_CSRF_HEADER, csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let views = access.agent_token_views(true);
+        let gv_a = views
+            .iter()
+            .find(|v| v.id == tok_a)
+            .unwrap()
+            .grant_version
+            .clone();
+        let gv_b = views
+            .iter()
+            .find(|v| v.id == tok_b)
+            .unwrap()
+            .grant_version
+            .clone();
+
+        // 1. Multi-token Full request when NO Full grant exists -> 400 full_single_token_only.
+        let r_multi = post_timed(json!({
+            "token_ids": [tok_a.as_str(), tok_b.as_str()],
+            "tier": "full",
+            "duration_sec": 3600,
+            "confirmed": true,
+            "expected": {
+                "run_id": exec.run_id,
+                "targets": {
+                    tok_a.clone(): { "grant_version": gv_a, "grant_id": null },
+                    tok_b.clone(): { "grant_version": gv_b, "grant_id": null }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(r_multi.status(), StatusCode::BAD_REQUEST);
+        let b_multi: Value =
+            serde_json::from_slice(&to_bytes(r_multi.into_body(), MAX_JSON_BODY).await.unwrap())
+                .unwrap();
+        assert_eq!(b_multi["error"], "full_single_token_only");
+
+        // 2. Grant Full on token A -> 200 OK.
+        let r_a = post_timed(json!({
+            "token_ids": [tok_a.as_str()],
+            "tier": "full",
+            "duration_sec": 3600,
+            "confirmed": true,
+            "expected": {
+                "run_id": exec.run_id,
+                "targets": {
+                    tok_a.clone(): { "grant_version": gv_a, "grant_id": null }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(r_a.status(), StatusCode::OK);
+
+        // 3. Single-token Full on token B while A holds Full -> 409 full_grant_conflict.
+        let r_b = post_timed(json!({
+            "token_ids": [tok_b.as_str()],
+            "tier": "full",
+            "duration_sec": 3600,
+            "confirmed": true,
+            "expected": {
+                "run_id": exec.run_id,
+                "targets": {
+                    tok_b.clone(): { "grant_version": gv_b, "grant_id": null }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(r_b.status(), StatusCode::CONFLICT);
+        let b_b: Value =
+            serde_json::from_slice(&to_bytes(r_b.into_body(), MAX_JSON_BODY).await.unwrap())
+                .unwrap();
+        assert_eq!(b_b["error"], "full_grant_conflict");
+
+        drop(exec);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

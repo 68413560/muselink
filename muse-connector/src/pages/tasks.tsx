@@ -315,6 +315,10 @@ export default function TasksPage({
     selected: Record<string, { spaceId: string; lastChangeSeq: number }>;
     changedNotice: boolean;
     submitting: boolean;
+    resultSummary: {
+      acceptedCount: number;
+      skipped: Array<{ taskId: string; title: string; reason: string }>;
+    } | null;
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
@@ -1209,10 +1213,11 @@ export default function TasksPage({
       selected,
       changedNotice: false,
       submitting: false,
+      resultSummary: null,
     });
   };
   useEffect(() => {
-    if (!batchAcceptDialog || batchAcceptDialog.submitting) return;
+    if (!batchAcceptDialog || batchAcceptDialog.submitting || batchAcceptDialog.resultSummary) return;
     const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
     const entries = Object.entries(batchAcceptDialog.selected);
     let pruned = false;
@@ -1227,7 +1232,7 @@ export default function TasksPage({
     }
     if (pruned) {
       setBatchAcceptDialog((prev) =>
-        prev && !prev.submitting
+        prev && !prev.submitting && !prev.resultSummary
           ? { ...prev, selected: nextSelected, changedNotice: true }
           : prev,
       );
@@ -1274,24 +1279,31 @@ export default function TasksPage({
         const skipped = res.data.skipped.length;
         if (skipped > 0) {
           const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
-          const detailed = res.data.skipped.slice(0, 3).map((s) => {
-            const name = titleById.get(s.task_id) ?? s.task_id;
-            return `${name}（${formatSkipReason(s.reason)}）`;
-          });
-          const reasonSummary =
-            res.data.skipped.length > 3
-              ? `${detailed.join(" / ")} …`
-              : detailed.join(" / ");
+          const skippedEntries = res.data.skipped.map((s) => ({
+            taskId: s.task_id,
+            title: titleById.get(s.task_id) ?? s.task_id,
+            reason: formatSkipReason(s.reason),
+          }));
           if (accepted === 0) {
-            toast.warning(t("未能验收所选任务（跳过 {0} 条：{1}）", skipped, reasonSummary));
+            toast.warning(t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skipped));
           } else {
             toast.warning(
-              t("已验收 {0} 条任务，跳过 {1} 条（{2}）", accepted, skipped, reasonSummary),
+              t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skipped),
             );
           }
-        } else {
-          toast.success(t("已验收 {0} 条任务", accepted));
+          setBatchAcceptDialog((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  submitting: false,
+                  resultSummary: { acceptedCount: accepted, skipped: skippedEntries },
+                }
+              : null,
+          );
+          await loadTasks();
+          return;
         }
+        toast.success(t("已验收 {0} 条任务", accepted));
         setBatchAcceptDialog(null);
         await loadTasks();
       } else {
@@ -2028,12 +2040,43 @@ export default function TasksPage({
       >
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
-            <DialogTitle>{t("批量验收待审阅交付")}</DialogTitle>
+            <DialogTitle>
+              {batchAcceptDialog?.resultSummary
+                ? t("批量验收结果明细")
+                : t("批量验收待审阅交付")}
+            </DialogTitle>
             <DialogDescription>
-              {t("勾选确认验收的任务；存在代码漂移警告的任务默认不勾选，建议先打开核对。")}
+              {batchAcceptDialog?.resultSummary
+                ? t(
+                    "已验收 {0} 条，以下 {1} 条任务被跳过，请按任务编号核对原因：",
+                    batchAcceptDialog.resultSummary.acceptedCount,
+                    batchAcceptDialog.resultSummary.skipped.length,
+                  )
+                : t("勾选确认验收的任务；存在代码漂移警告的任务默认不勾选，建议先打开核对。")}
             </DialogDescription>
           </DialogHeader>
-          {batchAcceptDialog ? (
+          {batchAcceptDialog?.resultSummary ? (
+            <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1" data-testid="batch-accept-skipped-list">
+              {batchAcceptDialog.resultSummary.skipped.map((entry) => (
+                <div
+                  key={entry.taskId}
+                  className="flex items-start justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="truncate font-medium text-foreground">
+                      {entry.title}
+                    </span>
+                    <span className="font-mono text-[11px] break-all text-muted-foreground">
+                      {entry.taskId}
+                    </span>
+                  </div>
+                  <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                    {entry.reason}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          ) : batchAcceptDialog ? (
             <div className="flex flex-col gap-2">
               {batchAcceptDialog.changedNotice ? (
                 <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
@@ -2101,26 +2144,34 @@ export default function TasksPage({
             </div>
           ) : null}
           <DialogFooter>
-            <Button
-              variant="outline"
-              disabled={Boolean(batchAcceptDialog?.submitting)}
-              onClick={() => setBatchAcceptDialog(null)}
-            >
-              {t("取消")}
-            </Button>
-            <Button
-              disabled={
-                !batchAcceptDialog ||
-                batchAcceptDialog.submitting ||
-                Object.keys(batchAcceptDialog.selected).length === 0
-              }
-              onClick={() => void confirmBatchAccept()}
-            >
-              {t(
-                "验收已选（{0}）",
-                batchAcceptDialog ? Object.keys(batchAcceptDialog.selected).length : 0,
-              )}
-            </Button>
+            {batchAcceptDialog?.resultSummary ? (
+              <Button onClick={() => setBatchAcceptDialog(null)}>
+                {t("关闭")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="outline"
+                  disabled={Boolean(batchAcceptDialog?.submitting)}
+                  onClick={() => setBatchAcceptDialog(null)}
+                >
+                  {t("取消")}
+                </Button>
+                <Button
+                  disabled={
+                    !batchAcceptDialog ||
+                    batchAcceptDialog.submitting ||
+                    Object.keys(batchAcceptDialog.selected).length === 0
+                  }
+                  onClick={() => void confirmBatchAccept()}
+                >
+                  {t(
+                    "验收已选（{0}）",
+                    batchAcceptDialog ? Object.keys(batchAcceptDialog.selected).length : 0,
+                  )}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
