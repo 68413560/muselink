@@ -3417,12 +3417,14 @@ mod tests {
         );
         fs::write(subdir.join("target_a.txt"), "same\n").unwrap();
         fs::write(subdir.join("target_b.txt"), "same\n").unwrap();
-        let require_symlinks = cfg!(unix)
-            || std::env::var("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").as_deref() == Ok("1");
+        #[cfg(windows)]
+        let require_symlinks =
+            std::env::var("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").as_deref() == Ok("1");
         let make_file_symlink = |target: &Path, link: &Path| -> bool {
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(target, link).is_ok()
+                std::os::unix::fs::symlink(target, link).unwrap();
+                true
             }
             #[cfg(windows)]
             {
