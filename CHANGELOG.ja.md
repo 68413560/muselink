@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+## [v0.7.5] - 2026-12-26
+
+### 新機能
+- **スペース単位の連携ガバナンス、クリーン時自動検収、一括検収、および再起動耐性のある結果受領確認に対応**：タスクスペースごとに既定の実行ツール、受信確認方式、既定ワークスペース、検収方式（既定 / デスクトップ手動検収のみ / クリーン時に自動検収）、および「方針レビューを必須化」を個別に設定できるようになりました。「クリーン時に自動検収」は Git 証跡が完全かつドリフト・機密／範囲外パス・失敗チェック・不可逆な副作用がゼロの場合のみ自動で完了し、条件を 1 つでも満たさない場合は手動検収へ戻します。あわせてデスクトップ一括検収（スキップ全件の ID・理由明細と自動分割送信に対応）と、再起動後も未読が消えない `pending-results`／冪等な `result-ack` を追加しました。既存ユーザーは「接続」画面から最新の接続案内を再コピーして Muse に送付してください。
+  - `core/agent_tasks/{model,runtime,inspection}.rs`・`core/api.rs`・`core/mcp_server.rs`・`service.rs` に `SpacePolicy`・`EffectivePolicy`・`AcceptanceMode`（`user` / `muse` / `auto_when_clean`）・アトミック保存 `update_space_with_policy` を追加。5 層ルーティング優先順位スナップショット（`routing_override > spec.target_worker > space_default_worker > global.auto_run_tool`）を実装し、グローバル `auto_run_enabled` / `allowed_auto_tools` 許可リストを絶対に迂回しないよう制限しました。`evaluate_auto_accept_gate` で `git_available`・`evidence_complete == Some(true)`・クリーンベースライン（管理下独立コピーはメイン作業ツリーの未コミット変更で誤遮断せず、原地／外部コピーの汚れは厳格遮断）・ゼロドリフト／機密／範囲外パス・未検証ゼロ・チェックリストの `Failed`/`Blocked` ゼロ・過去および今回の不可逆副作用ゼロを検証し、`TaskRecord.result_ack_required`・`result_acked_at` の永続化とトークン隔離された `GET /agent/v1/agent-tasks/pending-results`・冪等 `POST /agent/v1/agent-tasks/{task_id}/result-ack`（`<= v0.7.4` の完了済みタスクは洪泛させず `feed` と連携）、スナップショット検証付き `batch_accept_agent_tasks`、フロントエンドのスペース方針設定・一括検収（50 件単位の自動分割、クリーン交付のみ既定選択、全スキップ ID／理由一覧）および 4 言語 `agent-setup.ts` 案内を整備しました。
+- **WorkBuddy・CodeBuddy・DeepSeek Harness（`dsh`）を受領専用（claim-only）の指定ツール対象に追加**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：`workbuddy`・`codebuddy`・`dsh`（`deepseek-harness` エイリアス対応）を管理対象外の外部 MCP 指定先として追加し、既存の定向ルーティング・誤受領防止・`connected_mcp_workers` 検出・スペース既定ツール・リモート承認コンソール表示・デスクトップ専用引き継ぎプロンプトをそのまま利用できるようにしました（自動起動は行いません）。
+  - `core/cli_runner.rs`・`core/mcp_server.rs`・`src/lib/cli-tools.ts`・`src/components/tasks/task-meta.ts`・`src/pages/tasks.tsx`・`core/remote_approval_assets/app.js` で `TargetWorker` を 11 種の標準 ID へ拡張し、MCP `muselink_list_tasks` / `muselink_claim_task` スキーマおよびツール別引き継ぎ案内を更新しました。
+- **完全自動承認（Tier 3）の単回上限を 72 時間へ慎重に拡大し公開範囲の警告表示を強化**（[#74](https://github.com/Aenvo/MuseLink/issues/74)）：単一トークン排他、メモリ限定保持（再起動・更新・一時停止で即消去）、単調時計＋システム時刻の二重監視、完全監査を維持したまま、完全自動承認の単回上限を 24 時間から 72 時間（3 日間）へ引き上げました。完全自動承認の選択時はデスクトップ・リモート承認画面の双方で現在の公開範囲（Tailscale Funnel / Cloudflare 公開 / Tailnet 内のみ）を明示し、24 時間超は待機と日数の再入力確認を必須化、リモート側ではデスクトップで独立 PIN が設定済みの場合のみ許可します。
+  - `core/exec_runtime.rs`・`core/remote_approval_api.rs`・`service.rs`・`src/components/timed-grant-dialog.tsx`・`core/remote_approval_assets/app.js` で `MAX_TIMED_GRANT_FULL_SECS` を 72 時間へ拡張し、`requires_configured_pin`・リクエスト跨ぎの単一トークン排他・単一ロック `exposure_info()`・4 言語の公開範囲コールアウトおよび回帰テストを追加しました。
+
+### 改善
+- **管理下 CLI 正常終了時の有界「確認中（`verifying`）」ハンドシェイクを追加**：管理下 CLI が終了コード 0 で終了した直後に MCP 経由の結果反映が進行中でも、最大 3 秒の「確認中」状態を挟むことで完了直前の「実行中断」誤表示やソフト拒否誤判定を防ぎ、いつでも手動停止できるようにしました。
+  - `core/cli_runner.rs`・`core/cli_model.rs`・`core/agent_tasks/runtime.rs` にロック外 `verify_zero_exit` ハンドシェイク、実行単位の `Execution.delivered` 帰属管理（再キュー後の別ラウンド誤帰属防止）、および `active.insert` 直後の `RunSlotGuard` RAII スロット保護を実装しました。
+
+### 修正
+- **リモート承認コンソールの連携タスクエラーを 4 言語対応し、完全自動承認のエラーコードを分離**：`/approval` でタスク未検出・状態変化・削除中・アーカイブ済み・確認期限切れ・機能無効などの連携エラーをホストパス非露出のまま 4 言語で正しく案内し、「複数トークン同時選択」と「他トークンで完全自動承認が有効」を言語切替中も安定して区別できるようにしました。
+  - `core/remote_approval_api.rs`・`core/exec_runtime.rs`・`core/remote_approval_assets/app.js` で静的許可リストの `task_approval_error` コードを統一し、`400 full_single_token_only` と `409 full_grant_conflict` を `Language::text` 4 言語集合による言語非依存判定へ分離、Safari 11.1+ 互換の 4 言語辞書および Rust / Playwright 回帰テストを追加しました。
+- **ツール未指定タスクの遅延受領競合および MCP クライアント身元登録の境界不具合を修正**：対象ツール未指定の管理下 CLI タスクでプロセス終了後に古い `cli_run_id` で遅延受領して実行中のまま滞留する競合を解消し、MCP の `checklist` / `verification_runs` 厳格検証、ツール別の 30 分信頼タイムスタンプ分離、および活動記録前の `worker_kind` 制御文字・ブランド競合チェックを強化しました。
+  - `core/agent_tasks/{model,runtime}.rs` と `core/mcp_server.rs` で `claim_with_run` Phase 1 の `cli_run_id` 検証を無条件実行へ広げ Phase 1 紐付けを保持、`ConnectedMcpClient` の有効期限管理を `TargetWorker` 別の `trusted_worker_seen_at` へ分離、活動記録前に `worker_kind_arg` と `infer_mcp_client_target_worker` で検証するよう改め、`muselink_submit_result` の構造化配列検証を厳格化しました。
+
 ## [v0.7.4] - 2026-12-25
 
 ### セキュリティ

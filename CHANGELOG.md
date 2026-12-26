@@ -6,6 +6,26 @@
 
 ## [Unreleased]
 
+## [v0.7.5] - 2026-12-26
+
+### 新增功能
+- **支持空间级协作治理、干净时自动验收、批量验收与可恢复结果签收**：现在可在每个任务空间独立配置默认执行工具、收件确认方式、默认工作区、验收方式（默认 / 仅桌面人工验收 / 干净时自动验收）与「强制先审方案」；「干净时自动验收」仅在 Git 证据完整且零漂移、零敏感/越界路径、无失败自检与无不可逆副作用时自动收口，任一条件不满足立即回退人工复核；同时新增桌面端批量验收弹窗（含完整跳过明细与自动分片）以及可跨重启恢复的 `pending-results` / 幂等 `result-ack` 结果签收链路。建议现有用户在「连接」页重新复制最新接入说明发给 Muse 以启用完整巡检与签收能力。
+  - 在 `core/agent_tasks/{model,runtime,inspection}.rs`、`core/api.rs`、`core/mcp_server.rs` 与 `service.rs` 中新增 `SpacePolicy`、`EffectivePolicy`、`AcceptanceMode`（`user` / `muse` / `auto_when_clean`）及原子保存接口 `update_space_with_policy`；实现五层路由优先级快照（`routing_override > spec.target_worker > space_default_worker > global.auto_run_tool`）且严格遵守全局 `auto_run_enabled` / `allowed_auto_tools` 白名单不越权自动拉起；在 `evaluate_auto_accept_gate` 中强制校验 `git_available`、`evidence_complete == Some(true)`、工作区干净基线（隔离独立副本不因主目录未提交改动误拦，原地与外部目录严格拦截脏基线）、零漂移/敏感/越界路径、零待验证项、检查清单无 `Failed`/`Blocked` 及历史与当次零不可逆副作用；持久化 `TaskRecord.result_ack_required` 与 `result_acked_at` 并提供令牌隔离的 `GET /agent/v1/agent-tasks/pending-results` 与幂等 `POST /agent/v1/agent-tasks/{task_id}/result-ack`（存量 `<= v0.7.4` 已完成任务不洪泛，同步联动 `feed`）；新增 `batch_accept_agent_tasks`（含空间与 `last_change_seq` 快照校验）及前端 `pages/tasks.tsx` 空间策略配置、批量验收（自动 50 条分片、漂移/缺失交付默认不勾选、完整跳过 ID 与原因明细）与四语 `agent-setup.ts` 接入指引更新。
+- **支持将 WorkBuddy、CodeBuddy 与 DeepSeek Harness（`dsh`）作为仅认领定向派单目标**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：新增 `workbuddy`、`codebuddy`、`dsh`（支持 `deepseek-harness` 别名）三个受控外部 MCP 目标，复用现有定向路由、防误抢、`connected_mcp_workers` 在线探测、空间默认执行工具、远程审批台路由标注与桌面端专属接单提示词，不做自动拉起，保持治理边界清晰。
+  - 在 `core/cli_runner.rs`、`core/mcp_server.rs`、`src/lib/cli-tools.ts`、`src/components/tasks/task-meta.ts`、`src/pages/tasks.tsx` 与 `core/remote_approval_assets/app.js` 中扩展 `TargetWorker` 至 11 个标准 ID，同步更新 MCP `muselink_list_tasks` / `muselink_claim_task` 工具 Schema 与桌面端品牌标签/接单提示词。
+- **审慎放宽完全放行（Tier 3）单次上限至 72 小时并强化风险暴露面提示**（[#74](https://github.com/Aenvo/MuseLink/issues/74)）：在坚持单令牌互斥、仅内存生效（重启/更新/暂停即清空）、双时钟防休眠与完整审计的前提下，将完全放行的单次上限从 24 小时放宽至 72 小时（3 天）；开启完全放行时桌面端与远程审批台均醒目提示当前连接暴露面（Tailscale Funnel / Cloudflare 公网 / Tailnet 内网），超过 24 小时强制等待、手输天数确认，且远程端必须已在桌面配置高风险确认密码（PIN）方可开启。
+  - 在 `core/exec_runtime.rs`、`core/remote_approval_api.rs`、`service.rs`、`src/components/timed-grant-dialog.tsx` 与 `core/remote_approval_assets/app.js` 中放宽 `MAX_TIMED_GRANT_FULL_SECS` 至 72 小时，新增 `requires_configured_pin` 强制校验、跨请求单令牌互斥、单锁原子读取 `exposure_info()` 与四语暴露面警示卡片及回归测试。
+
+### 优化
+- **新增托管 CLI 正常退出「核验中」有界握手**：托管 CLI 以退出码 0 结束且尚有在途 MCP 交付落盘时，先进入最长 3 秒的「核验中（`verifying`）」过渡态等待结果确认，避免正常完成瞬间误闪「执行中断」或被误判为权限软拒绝，并支持随时手动中止。
+  - 在 `core/cli_runner.rs`、`core/cli_model.rs` 与 `core/agent_tasks/runtime.rs` 中实现锁外 `verify_zero_exit` 握手、`Execution.delivered` 按次运行归属绑定（防止跨轮重排队窃取交付归属）以及紧邻 `active.insert` 后的 `RunSlotGuard` RAII 槽位保护。
+
+### 修复
+- **补齐远程审批台协作任务错误四语本地化并区分完全放行错误码**：跨设备远程审批页（`/approval`）现已为任务不存在、状态已变化、正在删除、已归档、确认超时、功能关闭等协作错误提供完整四语提示且绝不泄露主机路径，同时将「多令牌同选」与「已有其他 Muse 开启完全放行」拆分为独立错误码，跨语言切换时映射依然稳定。
+  - 在 `core/remote_approval_api.rs`、`core/exec_runtime.rs` 与 `core/remote_approval_assets/app.js` 中统一 `task_approval_error` 静态白名单错误码映射、拆分 `400 full_single_token_only` 与 `409 full_grant_conflict`（以 `Language::text` 四语集合做与当前语言无关的分类匹配），并补充 Safari 11.1+ 兼容四语字典与端到端 Playwright/Rust 回归。
+- **修复无定向任务迟到认领竞态与 MCP 客户端身份登记边界问题**：无显式定向目标的托管 CLI 任务在进程先退出后不再允许凭旧 `cli_run_id` 迟到认领卡死在执行中；同时加固了 MCP 严格 `checklist`/`verification_runs` 校验、按工具隔离的 30 分钟活跃时间戳与记录活动前的 `worker_kind` 控制字符/品牌冲突校验，防止宽松 `User-Agent` 或非法参数污染已连接客户端能力列表。
+  - 在 `core/agent_tasks/{model,runtime}.rs` 与 `core/mcp_server.rs` 中将 `cli_run_id` 校验移至 `claim_with_run` Phase 1 无条件执行并保留 Phase 1 绑定、将 `ConnectedMcpClient` 活跃时间改为按 `TargetWorker` 隔离的 `trusted_worker_seen_at`、在记录活动前经 `worker_kind_arg` 与 `infer_mcp_client_target_worker` 完成合法性与会话品牌冲突校验，并收紧 `muselink_submit_result` 结构化数组解析。
+
 ## [v0.7.4] - 2026-12-25
 
 ### 安全修复
