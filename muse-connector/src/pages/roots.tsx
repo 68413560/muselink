@@ -12,7 +12,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Notice, type Confirmation } from "@/components/feedback";
-import type { BridgeModel, RevokeTimedOutcome } from "@/lib/use-bridge";
+import type { BridgeModel, RevokeTimedOutcome, TimedGrantTier } from "@/lib/use-bridge";
 
 const SESSIONS_PAGE_SIZE = 6;
 
@@ -33,6 +33,7 @@ export default function Roots({
 }) {
   const { t } = useLanguage();
   const [timedOpen, setTimedOpen] = useState(false);
+  const [timedInitial, setTimedInitial] = useState<{ tokenId: string; tier: TimedGrantTier } | null>(null);
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revokePreselect, setRevokePreselect] = useState<string[] | null>(null);
   const [sessionPage, setSessionPage] = useState(1);
@@ -268,6 +269,7 @@ export default function Roots({
                         disabled={busy || (!hasActiveTimedGrants && (!execAvailable || !hasExecTokens))}
                         onCheckedChange={(next) => {
                           if (next) {
+                            setTimedInitial(null);
                             setTimedOpen(true);
                           } else {
                             setRevokePreselect(timedGrants.map(g => g.grant_id));
@@ -312,9 +314,22 @@ export default function Roots({
                                 <GrantTime snapshot={snapshot} expires={grant.expires_at_ms} mode="remaining" />
                               </span>
                             </div>
-                            <div className="flex shrink-0 items-center gap-3">
+                            <div className="flex shrink-0 items-center gap-2">
                               {grant.running_jobs > 0 ? (
                                 <RunningJobsPopover grant={grant} busy={busy} bridge={bridge} />
+                              ) : null}
+                              {execAvailable && execTokens.some((tok) => tok.id === grant.token_id) ? (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setTimedInitial({ tokenId: grant.token_id, tier: grant.tier });
+                                    setTimedOpen(true);
+                                  }}
+                                >
+                                  {t("调整")}
+                                </Button>
                               ) : null}
                               <Button
                                 size="sm"
@@ -355,7 +370,10 @@ export default function Roots({
                             variant="outline"
                             disabled={busy}
                             className="w-full border-dashed"
-                            onClick={() => setTimedOpen(true)}
+                            onClick={() => {
+                              setTimedInitial(null);
+                              setTimedOpen(true);
+                            }}
                           >
                             {t("+ 为其他 Muse 开启")}
                           </Button>
@@ -370,7 +388,16 @@ export default function Roots({
         </>
       ) : null}
 
-      <TimedGrantDialog open={timedOpen} onOpenChange={setTimedOpen} bridge={bridge} />
+      <TimedGrantDialog
+        open={timedOpen}
+        onOpenChange={(next) => {
+          setTimedOpen(next);
+          if (!next) setTimedInitial(null);
+        }}
+        bridge={bridge}
+        initialTokenId={timedInitial?.tokenId ?? null}
+        initialTier={timedInitial?.tier ?? null}
+      />
       <RevokeTimedGrantsDialog
         open={revokeOpen}
         onOpenChange={setRevokeOpen}

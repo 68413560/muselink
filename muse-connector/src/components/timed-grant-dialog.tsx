@@ -28,10 +28,14 @@ export default function TimedGrantDialog({
   open,
   onOpenChange,
   bridge,
+  initialTokenId = null,
+  initialTier = null,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   bridge: BridgeModel;
+  initialTokenId?: string | null;
+  initialTier?: TimedGrantTier | null;
 }) {
   const { t } = useLanguage();
   const tokens = useMemo(
@@ -109,14 +113,20 @@ export default function TimedGrantDialog({
 
   useEffect(() => {
     if (!open) return;
-    setTier("sandbox");
     setPreset("1800");
     setCustomHours("2");
     setCustomDays("3");
+    if (initialTokenId && tokens.some((tok) => tok.id === initialTokenId)) {
+      const existing = (bridge.snapshot?.timed_grants ?? []).find((g) => g.token_id === initialTokenId);
+      setTier(initialTier ?? existing?.tier ?? "sandbox");
+      setSelectedIds([initialTokenId]);
+      return;
+    }
+    setTier("sandbox");
     const activeSet = new Set((bridge.snapshot?.timed_grants ?? []).map((g) => g.token_id));
     const preferred = tokens.find((tok) => !activeSet.has(tok.id)) ?? tokens[0];
     setSelectedIds(preferred ? [preferred.id] : []);
-  }, [open]);
+  }, [open, initialTokenId, initialTier]);
 
   useLayoutEffect(() => {
     if (!open) return;

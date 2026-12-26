@@ -2766,3 +2766,94 @@ test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepS
     await page.locator("#task-pending-list").getByText(`Muse → ${label}`).waitFor();
   }
 });
+
+for (const remote of [false, true]) {
+  const surface = remote ? "remote" : "desktop";
+  test(`${surface}: per-grant Adjust button preselects token and tier when all tokens are granted`, async t => {
+    const activeTokens = tokens.slice(0, 2);
+    const activeGrants = [
+      { ...grant("A"), tier: "sandbox" },
+      { ...grant("B"), tier: "full", expires_at_ms: Date.now() + 2 * 86400 * 1000 },
+    ];
+    const { page } = await setup(t, remote, {
+      tokens: activeTokens,
+      timed_grants: activeGrants,
+      has_pin: false,
+    });
+    if (remote) {
+      assert.equal(await page.locator("#timed-add-row").isVisible(), false);
+      await page.locator("#timed-list .btn-outline").nth(1).click();
+      assert.equal(await page.locator("#tm-tier-full").evaluate(el => el.classList.contains("active")), true);
+      assert.equal(await page.locator('[name="tm-token-choice"]').nth(1).isChecked(), true);
+    } else {
+      assert.equal(await page.getByRole("button", { name: "+ 为其他 Muse 开启" }).count(), 0);
+      await page.getByRole("button", { name: "调整", exact: true }).nth(1).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByRole("heading", { name: "要开启完全放行吗？" }).waitFor();
+      assert.equal(await dialog.locator('[name="timed-grant-token"]').nth(1).isChecked(), true);
+    }
+  });
+}
+
+test("tasks: batch accept quick selection bar handles clean only, select all, clear, and drift warning", async t => {
+  const makeReviewTask = (id, title, driftWarnings = []) => ({
+    ...modelTask,
+    task_id: id,
+    space_id: "default",
+    status: "awaiting_review",
+    last_change_seq: 10,
+    spec: { ...modelTask.spec, title },
+    latest_result: {
+      task_id: id,
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        workspace_mode: "managed_worktree",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: driftWarnings,
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "ok",
+      summary_truncated: false,
+      submitted_at: "2026-12-26T00:00:00Z",
+    },
+  });
+  const rows = [
+    makeReviewTask("tsk_qs_1", "Clean 1"),
+    makeReviewTask("tsk_qs_2", "Clean 2"),
+    makeReviewTask("tsk_qs_3", "Drift 1", ["external change"]),
+  ];
+  const { page } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: rows,
+    taskDetails: Object.fromEntries(rows.map(r => [r.task_id, r])),
+  });
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("共 3 条待验收").waitFor();
+  await dialog.getByText("含告警 1 条").waitFor();
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（3）" }).waitFor();
+  await dialog.getByText("已勾选 1 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。").waitFor();
+
+  await dialog.getByRole("button", { name: "仅选干净项", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  assert.equal(await dialog.getByText("已勾选 1 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。").count(), 0);
+
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "清空", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（0）" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "验收已选（0）" }).isDisabled(), true);
+});

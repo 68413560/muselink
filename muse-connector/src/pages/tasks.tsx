@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -2159,7 +2160,11 @@ export default function TasksPage({
                   {batchAcceptDialog.resultSummary.errorMessage}
                 </p>
               ) : null}
-              <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1" data-testid="batch-accept-skipped-list">
+              <ScrollArea
+                type="always"
+                className="rounded-lg border border-border/70 bg-muted/15 [&>[data-slot=scroll-area-viewport]]:max-h-[min(52vh,420px)] [&>[data-slot=scroll-area-viewport]>div]:!block [&>[data-slot=scroll-area-viewport]>div]:w-full [&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong hover:[&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong-hover"
+              >
+                <div className="flex flex-col gap-1.5 p-2 pr-3" data-testid="batch-accept-skipped-list">
                 {batchAcceptDialog.resultSummary.skipped.map((entry) => (
                   <div
                     key={`skip-${entry.taskId}`}
@@ -2216,72 +2221,169 @@ export default function TasksPage({
                     </Badge>
                   </div>
                 ))}
-              </div>
+                </div>
+              </ScrollArea>
             </div>
-          ) : batchAcceptDialog ? (
+          ) : batchAcceptDialog ? (() => {
+            const totalCount = awaitingReviewTasksInSpace.length;
+            const selectableItems = awaitingReviewTasksInSpace.filter(
+              (item) => typeof item.last_change_seq === "number",
+            );
+            const cleanItems = selectableItems.filter(
+              (item) =>
+                item.latest_result &&
+                Array.isArray(item.latest_result.git_evidence?.drift_warnings) &&
+                item.latest_result.git_evidence.drift_warnings.length === 0,
+            );
+            const cleanIdSet = new Set(cleanItems.map((item) => item.task_id));
+            const flaggedCount = totalCount - cleanItems.length;
+            const selectedFlaggedCount = visibleSelectedEntries.filter(
+              (entry) => !cleanIdSet.has(entry.task_id),
+            ).length;
+            const allSelectableChecked =
+              selectableItems.length > 0 &&
+              visibleSelectedEntries.length >= selectableItems.length;
+            return (
             <div className="flex flex-col gap-2">
               {batchAcceptDialog.changedNotice ? (
                 <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
                   {t("部分已选任务已更新或移出当前空间，已自动取消勾选，请核对后再验收。")}
                 </p>
               ) : null}
-              <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1">
-                {awaitingReviewTasksInSpace.map((item) => {
-                  const checked = visibleSelectedIdSet.has(item.task_id);
-                  const missingResult = !item.latest_result;
-                  const missingSeq = typeof item.last_change_seq !== "number";
-                  const hasDrift =
-                    (item.latest_result?.git_evidence?.drift_warnings?.length ?? 0) > 0;
-                  return (
-                    <label
-                      key={item.task_id}
-                      className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs hover:bg-muted/40"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={batchAcceptDialog.submitting || missingSeq}
-                          onChange={() =>
-                            setBatchAcceptDialog((prev) => {
-                              if (!prev || typeof item.last_change_seq !== "number") return prev;
-                              const next = { ...prev.selected };
-                              if (visibleSelectedIdSet.has(item.task_id)) {
-                                delete next[item.task_id];
-                              } else {
-                                next[item.task_id] = {
-                                  spaceId: item.space_id,
-                                  lastChangeSeq: item.last_change_seq,
-                                };
-                              }
-                              return { ...prev, selected: next };
-                            })
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+                <span className="tabular-nums">
+                  {t("共 {0} 条待验收", totalCount)}
+                  {flaggedCount > 0 ? (
+                    <>
+                      {" · "}
+                      <span className="text-status-warning">
+                        {t("含告警 {0} 条", flaggedCount)}
+                      </span>
+                    </>
+                  ) : null}
+                </span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={batchAcceptDialog.submitting || cleanItems.length === 0}
+                    onClick={() =>
+                      setBatchAcceptDialog((prev) => {
+                        if (!prev) return prev;
+                        const next: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+                        for (const item of cleanItems) {
+                          if (typeof item.last_change_seq === "number") {
+                            next[item.task_id] = {
+                              spaceId: item.space_id,
+                              lastChangeSeq: item.last_change_seq,
+                            };
                           }
-                          className="size-3.5 shrink-0 cursor-pointer accent-checkbox-info"
-                        />
-                        <span className="truncate font-medium text-foreground">
-                          {item.spec.title}
-                        </span>
-                      </div>
-                      {missingSeq ? (
-                        <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                          {t("缺少版本序号")}
-                        </Badge>
-                      ) : missingResult ? (
-                        <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                          {t("缺少交付结果")}
-                        </Badge>
-                      ) : hasDrift ? (
-                        <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                          {t("含漂移警告")}
-                        </Badge>
-                      ) : null}
-                    </label>
-                  );
-                })}
+                        }
+                        return { ...prev, selected: next, changedNotice: false };
+                      })
+                    }
+                  >
+                    {t("仅选干净项")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={batchAcceptDialog.submitting || selectableItems.length === 0}
+                    onClick={() =>
+                      setBatchAcceptDialog((prev) => {
+                        if (!prev) return prev;
+                        if (allSelectableChecked) {
+                          return { ...prev, selected: {}, changedNotice: false };
+                        }
+                        const next: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+                        for (const item of selectableItems) {
+                          if (typeof item.last_change_seq === "number") {
+                            next[item.task_id] = {
+                              spaceId: item.space_id,
+                              lastChangeSeq: item.last_change_seq,
+                            };
+                          }
+                        }
+                        return { ...prev, selected: next, changedNotice: false };
+                      })
+                    }
+                  >
+                    {allSelectableChecked ? t("清空") : t("全选")}
+                  </Button>
+                </div>
               </div>
+              <ScrollArea
+                type="always"
+                className="rounded-lg border border-border/70 bg-muted/15 [&>[data-slot=scroll-area-viewport]]:max-h-[min(52vh,420px)] [&>[data-slot=scroll-area-viewport]>div]:!block [&>[data-slot=scroll-area-viewport]>div]:w-full [&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong hover:[&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong-hover"
+              >
+                <div className="flex flex-col gap-1.5 p-2 pr-3">
+                  {awaitingReviewTasksInSpace.map((item) => {
+                    const checked = visibleSelectedIdSet.has(item.task_id);
+                    const missingResult = !item.latest_result;
+                    const missingSeq = typeof item.last_change_seq !== "number";
+                    const hasDrift =
+                      (item.latest_result?.git_evidence?.drift_warnings?.length ?? 0) > 0;
+                    return (
+                      <label
+                        key={item.task_id}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs hover:bg-muted/40"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={batchAcceptDialog.submitting || missingSeq}
+                            onChange={() =>
+                              setBatchAcceptDialog((prev) => {
+                                if (!prev || typeof item.last_change_seq !== "number") return prev;
+                                const next = { ...prev.selected };
+                                if (visibleSelectedIdSet.has(item.task_id)) {
+                                  delete next[item.task_id];
+                                } else {
+                                  next[item.task_id] = {
+                                    spaceId: item.space_id,
+                                    lastChangeSeq: item.last_change_seq,
+                                  };
+                                }
+                                return { ...prev, selected: next };
+                              })
+                            }
+                            className="size-3.5 shrink-0 cursor-pointer accent-checkbox-info"
+                          />
+                          <span className="truncate font-medium text-foreground">
+                            {item.spec.title}
+                          </span>
+                        </div>
+                        {missingSeq ? (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t("缺少版本序号")}
+                          </Badge>
+                        ) : missingResult ? (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t("缺少交付结果")}
+                          </Badge>
+                        ) : hasDrift ? (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t("含漂移警告")}
+                          </Badge>
+                        ) : null}
+                      </label>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+              {selectedFlaggedCount > 0 ? (
+                <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
+                  {t("已勾选 {0} 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。", selectedFlaggedCount)}
+                </p>
+              ) : null}
             </div>
-          ) : null}
+            );
+          })() : null}
           <DialogFooter>
             {batchAcceptDialog?.resultSummary ? (
               <Button onClick={() => setBatchAcceptDialog(null)}>

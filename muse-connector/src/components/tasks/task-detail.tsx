@@ -1544,16 +1544,18 @@ export function TaskDetail({
                 ? t("{0} 已正常退出，正在核验交付结果…", activeToolLabel)
                 : t("正在由 {0} 自动接手并执行…", activeToolLabel)}
             </span>
-            <Button
-              size="sm"
-              variant="outline"
-              className={stickyBtnClass}
-              disabled={busy}
-              onClick={() => onStopCliRun(task)}
-            >
-              <Square data-icon="inline-start" className="size-3" />
-              {t("停止执行")}
-            </Button>
+            {!isVerifying ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className={stickyBtnClass}
+                disabled={busy}
+                onClick={() => onStopCliRun(task)}
+              >
+                <Square data-icon="inline-start" className="size-3" />
+                {t("停止执行")}
+              </Button>
+            ) : null}
           </div>
         );
       }

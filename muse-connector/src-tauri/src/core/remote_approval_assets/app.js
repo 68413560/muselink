@@ -88,6 +88,7 @@
       btnDeny: "拒绝",
       btnAllowOnce: "仅允许本次",
       btnAllowSession: "允许此目录 4 小时",
+      btnAdjust: "调整",
       btnRevoke: "收回授权",
       btnDisableToken: "停用",
       tokenDisabled: "已停用",
@@ -335,6 +336,7 @@
       btnDeny: "Deny",
       btnAllowOnce: "Allow Once",
       btnAllowSession: "Allow Folder 4h",
+      btnAdjust: "Adjust",
       btnRevoke: "Revoke",
       btnDisableToken: "Disable",
       tokenDisabled: "Disabled",
@@ -582,6 +584,7 @@
       btnDeny: "拒否",
       btnAllowOnce: "今回のみ許可",
       btnAllowSession: "このフォルダを 4 時間許可",
+      btnAdjust: "調整",
       btnRevoke: "許可を取り消す",
       btnDisableToken: "停止",
       tokenDisabled: "停止済み",
@@ -829,6 +832,7 @@
       btnDeny: "거부",
       btnAllowOnce: "이번만 허용",
       btnAllowSession: "이 폴더 4시간 허용",
+      btnAdjust: "조정",
       btnRevoke: "권한 회수",
       btnDisableToken: "비활성화",
       tokenDisabled: "비활성화됨",
@@ -1987,6 +1991,21 @@
         left.append(runChip);
       }
 
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.alignItems = "center";
+      actions.style.gap = "8px";
+      actions.style.flexShrink = "0";
+
+      if (appState && appState.exec_enabled && execTokens.some((tok) => tok.id === g.token_id)) {
+        const adjustBtn = document.createElement("button");
+        adjustBtn.type = "button";
+        adjustBtn.className = "btn btn-outline btn-sm";
+        adjustBtn.textContent = d.btnAdjust;
+        adjustBtn.addEventListener("click", () => openTimedModal(g.token_id, g.tier));
+        actions.append(adjustBtn);
+      }
+
       const revokeBtn = document.createElement("button");
       revokeBtn.type = "button";
       revokeBtn.className = "btn btn-ghost btn-sm";
@@ -1999,7 +2018,8 @@
         }
       });
 
-      row.append(left, revokeBtn);
+      actions.append(revokeBtn);
+      row.append(left, actions);
       container.append(row);
     }
 
@@ -3260,7 +3280,7 @@
   }
 
   let timedModalTrigger = null;
-  function openTimedModal() {
+  function openTimedModal(presetTokenId, presetTier) {
     timedModalTrigger = document.activeElement;
     const tokens = getExecTokens();
     modalIntent = null;
@@ -3268,10 +3288,18 @@
       showToast(t().tmNoExecToken);
       return;
     }
-    const activeIds = new Set(((appState && appState.timed_grants) || []).map((g) => g.token_id));
-    const preferred = tokens.find((tok) => !activeIds.has(tok.id)) || tokens[0];
-    modalSelectedTokens = new Set([preferred.id]);
-    modalTier = "sandbox";
+    const targetId = typeof presetTokenId === "string" && tokens.some((tok) => tok.id === presetTokenId)
+      ? presetTokenId
+      : null;
+    if (targetId) {
+      modalSelectedTokens = new Set([targetId]);
+      modalTier = presetTier === "full" ? "full" : "sandbox";
+    } else {
+      const activeIds = new Set(((appState && appState.timed_grants) || []).map((g) => g.token_id));
+      const preferred = tokens.find((tok) => !activeIds.has(tok.id)) || tokens[0];
+      modalSelectedTokens = new Set([preferred.id]);
+      modalTier = "sandbox";
+    }
     modalPreset = "1800";
     $("tm-hours-input").value = "2";
     $("tm-days-input").value = "3";
@@ -3640,7 +3668,7 @@
       openTimedModal();
     }
   });
-  $("timed-add-btn").addEventListener("click", openTimedModal);
+  $("timed-add-btn").addEventListener("click", () => openTimedModal());
 
   $("revoke-sessions-btn").addEventListener("click", () => void handleRevokeSessions(null, null));
   $("tm-close-btn").addEventListener("click", closeTimedModal);
