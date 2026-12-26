@@ -2614,6 +2614,86 @@ test("Phase 3: batch accept dialog preselects only clean delivered tasks and pru
   assert.equal(chunkCalls.length, 2);
   assert.equal(chunkCalls[0].args.items.length, 50);
   assert.equal(chunkCalls[1].args.items.length, 5);
+
+  // 6. P1-01a: 101 tasks where chunk 1 accepts 49 + skips 1 and chunk 2 fails ->
+  // shows full 4-group summary (49 accepted, 1 skipped, 50 uncertain, 1 unsent) and refreshes list.
+  const tasks101 = Array.from({ length: 101 }, (_, i) =>
+    mkReviewTask(`tsk_p101_${i}`, `P101 Task ${i}`, 300 + i, mkResult(`tsk_p101_${i}`, [])),
+  );
+  await update({
+    taskRows: tasks101,
+    batchAcceptOutcome: null,
+    batchAcceptOutcomes: [
+      {
+        ok: true,
+        data: {
+          accepted_ids: tasks101.slice(0, 49).map((x) => x.task_id),
+          skipped: [{ task_id: "tsk_p101_49", reason: "task_changed" }],
+        },
+      },
+      { ok: false, error: "chunk2 failed" },
+    ],
+  });
+  await page.evaluate(() => window.emitTasksChanged(400));
+  const listCallsBefore101 = await page.evaluate(() => window.listTaskCalls ?? 0);
+  await page.getByRole("button", { name: "批量验收（101）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（101）" }).click();
+  const list101 = dialog.getByTestId("batch-accept-skipped-list");
+  await list101.waitFor();
+  await dialog.getByText("已验收 49 条，跳过 1 条，结果未确认 50 条，未发送 1 条。").waitFor();
+  await dialog.getByText("chunk2 failed").waitFor();
+  assert.equal(await list101.locator('[data-testid="batch-accept-uncertain-item"]').count(), 50);
+  assert.equal(await list101.locator('[data-testid="batch-accept-unsent-item"]').count(), 1);
+  assert.ok((await page.evaluate(() => window.listTaskCalls ?? 0)) > listCallsBefore101);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 7. P1-01b: 3 tasks where chunk 1 throws with 0 prior results -> STILL refreshes list & marks 3 uncertain.
+  const tasks3 = [
+    mkReviewTask("tsk_throw_0", "Throw Task 0", 500, mkResult("tsk_throw_0", [])),
+    mkReviewTask("tsk_throw_1", "Throw Task 1", 501, mkResult("tsk_throw_1", [])),
+    mkReviewTask("tsk_throw_2", "Throw Task 2", 502, mkResult("tsk_throw_2", [])),
+  ];
+  await update({
+    taskRows: tasks3,
+    batchAcceptOutcomes: [{ throwError: "ipc lost" }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(510));
+  const listCallsBeforeThrow = await page.evaluate(() => window.listTaskCalls ?? 0);
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  const throwList = dialog.getByTestId("batch-accept-skipped-list");
+  await throwList.waitFor();
+  await dialog.getByText("ipc lost").waitFor();
+  assert.equal(await throwList.locator('[data-testid="batch-accept-uncertain-item"]').count(), 3);
+  assert.ok((await page.evaluate(() => window.listTaskCalls ?? 0)) > listCallsBeforeThrow);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 8. P1-01c: Mid-submit push removes 1 of 3 items -> button count & checkboxes stay synchronized.
+  const tasksMid = [
+    mkReviewTask("tsk_mid_0", "Mid Task 0", 600, mkResult("tsk_mid_0", [])),
+    mkReviewTask("tsk_mid_1", "Mid Task 1", 601, mkResult("tsk_mid_1", [])),
+    mkReviewTask("tsk_mid_2", "Mid Task 2", 602, mkResult("tsk_mid_2", [])),
+  ];
+  await update({
+    taskRows: tasksMid,
+    batchAcceptOutcomes: [{ defer: true }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(610));
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  await page.waitForFunction(() => (window.pendingBatchAccept?.length ?? 0) === 1);
+  // Push removes tsk_mid_2 while submission is in-flight.
+  await update({ taskRows: tasksMid.slice(0, 2) });
+  await page.evaluate(() => window.emitTasksChanged(611));
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 2);
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  // Resolve deferred call as failed -> stays open in resultSummary mode and closes cleanly.
+  await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "aborted" }));
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
 });
 
 test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {

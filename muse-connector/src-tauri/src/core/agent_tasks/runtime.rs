@@ -435,6 +435,7 @@ struct WorktreeUnmergedCacheEntry {
 }
 
 const WORKTREE_UNMERGED_CACHE_TTL: Duration = Duration::from_secs(15);
+const WORKTREE_UNMERGED_CACHE_MAX_ENTRIES: usize = 256;
 
 pub struct AgentTaskRuntime {
     store: TaskStore,
@@ -545,16 +546,12 @@ pub struct QueuedAutoDispatchCandidate {
 const ACTIVE_MCP_CLIENT_TTL_SECS: i64 = 30 * 60;
 
 fn resolve_client_target_worker(client: &ConnectedMcpClient) -> Option<TargetWorker> {
-    client
-        .worker_kind
-        .as_deref()
-        .and_then(infer_mcp_client_target_worker)
-        .or_else(|| {
-            client
-                .capability_eligible
-                .then(|| infer_mcp_client_target_worker(&client.name))
-                .flatten()
-        })
+    client.resolved_kind_worker.or_else(|| {
+        client
+            .capability_eligible
+            .then_some(client.resolved_name_worker)
+            .flatten()
+    })
 }
 
 fn collect_connected_mcp_workers(
@@ -879,6 +876,11 @@ impl AgentTaskRuntime {
     ) {
         const MAX_TRACKED_MCP_CLIENTS: usize = 16;
         let now = now_iso();
+        // Infer TargetWorker on the RAW inputs BEFORE sanitize_single_line strips control chars or truncates.
+        let name_trusted_worker = name_capability_eligible
+            .then(|| client_name.and_then(infer_mcp_client_target_worker))
+            .flatten();
+        let kind_trusted_worker = worker_kind.and_then(infer_mcp_client_target_worker);
         let cleaned_name = client_name
             .map(|c| sanitize_single_line(c, 64))
             .filter(|c| !c.is_empty());
@@ -895,16 +897,6 @@ impl AgentTaskRuntime {
         let cleaned_kind = worker_kind
             .map(|k| sanitize_single_line(k, 48))
             .filter(|k| !k.is_empty());
-        let name_trusted_worker = name_capability_eligible
-            .then(|| {
-                cleaned_name
-                    .as_deref()
-                    .and_then(infer_mcp_client_target_worker)
-            })
-            .flatten();
-        let kind_trusted_worker = cleaned_kind
-            .as_deref()
-            .and_then(infer_mcp_client_target_worker);
         let mut notify = false;
         {
             let mut st = self.state.lock().unwrap();
@@ -922,10 +914,14 @@ impl AgentTaskRuntime {
                         notify = true;
                     }
                     if let Some(tw) = name_trusted_worker {
+                        entry.resolved_name_worker = Some(tw);
                         entry.trusted_worker_seen_at.insert(tw, now.clone());
                     }
-                    if let Some(tw) = kind_trusted_worker {
-                        entry.trusted_worker_seen_at.insert(tw, now.clone());
+                    if worker_kind.is_some() {
+                        entry.resolved_kind_worker = kind_trusted_worker;
+                        if let Some(tw) = kind_trusted_worker {
+                            entry.trusted_worker_seen_at.insert(tw, now.clone());
+                        }
                     }
                     if cleaned_version.is_some() && entry.version != cleaned_version {
                         entry.version = cleaned_version.clone();
@@ -963,6 +959,8 @@ impl AgentTaskRuntime {
                             version: cleaned_version,
                             worker_kind: cleaned_kind,
                             capability_eligible: name_capability_eligible,
+                            resolved_name_worker: name_trusted_worker,
+                            resolved_kind_worker: kind_trusted_worker,
                             trusted_worker_seen_at,
                             first_seen_at: now.clone(),
                             last_seen_at: now.clone(),
@@ -1634,8 +1632,14 @@ impl AgentTaskRuntime {
             .worktree_unmerged_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if cache.len() > 256 {
-            cache.clear();
+        if !cache.contains_key(&record.task_id)
+            && cache.len() >= WORKTREE_UNMERGED_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.checked_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
         }
         cache.insert(
             record.task_id.clone(),
@@ -4007,10 +4011,7 @@ impl AgentTaskRuntime {
         {
             Ok(wt_state) => {
                 let mut base = git_ops::capture_baseline(&wt_state.effective_cwd);
-                base.source_preexisting_dirty_files = git_ops::capture_dirty_files(source_cwd);
-                if base.source_preexisting_dirty_files.is_none() {
-                    base.baseline_complete = Some(false);
-                }
+                git_ops::attach_managed_source_baseline(&mut base, source_cwd);
                 let eff = wt_state.effective_cwd.clone();
                 Ok(WorktreeSetup {
                     mode: WorkspaceMode::ManagedWorktree,
@@ -4375,11 +4376,7 @@ impl AgentTaskRuntime {
                     Some(existing) => existing,
                     None => {
                         let mut captured = git_ops::capture_baseline(&wt.effective_cwd);
-                        captured.source_preexisting_dirty_files =
-                            git_ops::capture_dirty_files(&source_cwd);
-                        if captured.source_preexisting_dirty_files.is_none() {
-                            captured.baseline_complete = Some(false);
-                        }
+                        git_ops::attach_managed_source_baseline(&mut captured, &source_cwd);
                         captured
                     }
                 };
@@ -7414,6 +7411,201 @@ mod tests {
             AgentTaskStatus::Completed,
             "clean ManagedWorktree should auto-accept even when main checkout has preexisting dirty files"
         );
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p4_managed_worktree_auto_accept_source_drift_matrix() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(v075_policy(AcceptanceMode::AutoWhenClean)),
+        )
+        .unwrap();
+        let repo = base.join("workspace/repo");
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        std::fs::write(repo.join("old.txt"), "v1\n").unwrap();
+        git(&["add", "old.txt"]);
+        git(&["commit", "-m", "add old"]);
+        std::fs::write(repo.join("old.txt"), "preexisting-old\n").unwrap();
+        std::fs::write(repo.join("draft.txt"), "preexisting-draft\n").unwrap();
+
+        let run_wt_task = |key: &str, mutate_source: &dyn Fn()| -> (AgentTaskStatus, String) {
+            let mut req = v075_request(key);
+            req.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+            let (_, view) = rt.submit_task(&p, req, "local").unwrap();
+            let id = view.task_id;
+            let claimed = rt.claim_task(&id, worker(), None).unwrap();
+            let src_dir = PathBuf::from(&claimed.effective_cwd).join("src");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::write(src_dir.join("work.txt"), format!("{key}\n")).unwrap();
+            mutate_source();
+            let res = rt.submit_result(&id, "worker-1", result_input()).unwrap();
+            let detail = rt
+                .get_task_detail(&id)
+                .unwrap()
+                .events
+                .last()
+                .and_then(|e| e.detail.clone())
+                .unwrap_or_default();
+            (res.status, detail)
+        };
+
+        // 1. Untouched preexisting dirty tracked + untracked files -> still auto-accepts cleanly.
+        let (st1, _) = run_wt_task("wt-untouched", &|| {});
+        assert_eq!(st1, AgentTaskStatus::Completed);
+
+        // 2. Preexisting dirty tracked file modified in-place -> blocked (drift_warnings_present).
+        let (st2, d2) = run_wt_task("wt-modify-tracked", &|| {
+            std::fs::write(repo.join("old.txt"), "overwritten-old\n").unwrap();
+        });
+        assert_eq!(st2, AgentTaskStatus::AwaitingReview);
+        assert!(d2.contains("drift_warnings_present"), "{d2}");
+
+        // 3. Preexisting untracked file modified in-place -> blocked (drift_warnings_present).
+        let (st3, d3) = run_wt_task("wt-modify-untracked", &|| {
+            std::fs::write(repo.join("draft.txt"), "overwritten-draft\n").unwrap();
+        });
+        assert_eq!(st3, AgentTaskStatus::AwaitingReview);
+        assert!(d3.contains("drift_warnings_present"), "{d3}");
+
+        // 4. Preexisting dirty tracked file reverted -> blocked (drift_warnings_present).
+        let (st4, d4) = run_wt_task("wt-revert-tracked", &|| {
+            git(&["checkout", "--", "old.txt"]);
+        });
+        assert_eq!(st4, AgentTaskStatus::AwaitingReview);
+        assert!(d4.contains("drift_warnings_present"), "{d4}");
+
+        // 5. Primary repo HEAD moves (leaving clean working tree) -> blocked (drift_warnings_present).
+        std::fs::remove_file(repo.join("draft.txt")).unwrap();
+        let (st5, d5) = run_wt_task("wt-head-move", &|| {
+            std::fs::write(repo.join("head_move.txt"), "commit\n").unwrap();
+            git(&["add", "head_move.txt"]);
+            git(&["commit", "-m", "advance head"]);
+        });
+        assert_eq!(st5, AgentTaskStatus::AwaitingReview);
+        assert!(d5.contains("drift_warnings_present"), "{d5}");
+
+        // 6a. New dirty file added in primary repo -> blocked (drift_warnings_present).
+        let (st6a, d6a) = run_wt_task("wt-new-dirty", &|| {
+            std::fs::write(repo.join("new.txt"), "unexpected\n").unwrap();
+        });
+        assert_eq!(st6a, AgentTaskStatus::AwaitingReview);
+        assert!(d6a.contains("drift_warnings_present"), "{d6a}");
+
+        // 6b. Missing source_dirty_fingerprint in baseline -> fail-closed (evidence_incomplete).
+        let mut req6b = v075_request("wt-missing-fp");
+        req6b.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+        let (_, view6b) = rt.submit_task(&p, req6b, "local").unwrap();
+        let id6b = view6b.task_id;
+        let claimed6b = rt.claim_task(&id6b, worker(), None).unwrap();
+        let src6b = PathBuf::from(&claimed6b.effective_cwd).join("src");
+        std::fs::create_dir_all(&src6b).unwrap();
+        std::fs::write(src6b.join("work.txt"), "fp-missing\n").unwrap();
+        if let Some(b) = rt.write_state().baselines.get_mut(&id6b) {
+            b.source_dirty_fingerprint = None;
+        }
+        let res6b = rt.submit_result(&id6b, "worker-1", result_input()).unwrap();
+        assert_eq!(res6b.status, AgentTaskStatus::AwaitingReview);
+        let d6b = rt
+            .get_task_detail(&id6b)
+            .unwrap()
+            .events
+            .last()
+            .and_then(|e| e.detail.clone())
+            .unwrap_or_default();
+        assert!(d6b.contains("evidence_incomplete"), "{d6b}");
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p4_worktree_unmerged_cache_evicts_oldest_instead_of_clearing() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mut req = v075_request("cache-evict-wt");
+        req.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+        let (_, view) = rt.submit_task(&p, req, "local").unwrap();
+        let claimed = rt.claim_task(&view.task_id, worker(), None).unwrap();
+        let wt_state = rt
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&view.task_id)
+            .unwrap()
+            .managed_worktree
+            .clone()
+            .unwrap();
+        assert!(PathBuf::from(&claimed.effective_cwd).is_dir());
+
+        let base_template = rt
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&view.task_id)
+            .unwrap()
+            .clone();
+        let start = Instant::now() - Duration::from_secs(10);
+        {
+            let mut cache = rt.worktree_unmerged_cache.lock().unwrap();
+            for i in 0..WORKTREE_UNMERGED_CACHE_MAX_ENTRIES {
+                cache.insert(
+                    format!("old-{i}"),
+                    WorktreeUnmergedCacheEntry {
+                        change_seq: 1,
+                        merged: false,
+                        cleaned: false,
+                        has_unmerged: false,
+                        checked_at: start + Duration::from_millis(i as u64),
+                    },
+                );
+            }
+        }
+        for i in 0..2 {
+            let mut rec = base_template.clone();
+            rec.task_id = format!("new-{i}");
+            rec.managed_worktree = Some(wt_state.clone());
+            rt.record_worktree_unmerged_cache(&rec, true);
+        }
+        let cache = rt.worktree_unmerged_cache.lock().unwrap();
+        assert_eq!(cache.len(), WORKTREE_UNMERGED_CACHE_MAX_ENTRIES);
+        assert!(!cache.contains_key("old-0"));
+        assert!(!cache.contains_key("old-1"));
+        assert!(cache.contains_key("old-2"));
+        assert!(cache.contains_key("new-0"));
+        assert!(cache.contains_key("new-1"));
+        drop(cache);
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p4_mcp_raw_input_rejects_control_char_and_truncation_spoofing() {
+        let (base, _, rt, _) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let padded = format!("dsh{}x", " ".repeat(45));
+        rt.record_mcp_client_activity_with_eligibility(Some("ds\0h"), None, None, true, true);
+        rt.record_mcp_client_activity_with_eligibility(None, None, Some("ds\0h"), true, true);
+        rt.record_mcp_client_activity_with_eligibility(
+            Some(&padded),
+            None,
+            Some(&padded),
+            true,
+            true,
+        );
+        assert!(
+            rt.connected_mcp_workers().is_empty(),
+            "control-char or truncated spoofed names must not resolve to TargetWorker::Dsh"
+        );
+        assert!(rt.snapshot().connected_mcp_workers.is_empty());
 
         std::fs::remove_dir_all(base).unwrap();
     }

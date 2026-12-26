@@ -543,6 +543,12 @@ pub struct GitBaseline {
     /// 主仓库初始脏文件快照（仅托管隔离副本模式采集），用于交付时检测主目录意外写入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_preexisting_dirty_files: Option<Vec<String>>,
+    /// 主仓库初始完整 HEAD commit SHA（仅托管隔离副本模式采集），用于检测源 HEAD 变更。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_head_commit: Option<String>,
+    /// 主仓库初始工作树与暂存区双向内容指纹（仅托管隔离副本模式采集），用于检测预存脏文件被原地改写或回滚。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dirty_fingerprint: Option<String>,
     /// 若基线采集过程中短 HEAD 或脏文件检查失败，标记为 `Some(false)`，防止后续误判为“完整、无变更”。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_complete: Option<bool>,
@@ -1369,6 +1375,10 @@ pub struct ConnectedMcpClient {
     pub worker_kind: Option<String>,
     #[serde(skip)]
     pub capability_eligible: bool,
+    #[serde(skip)]
+    pub resolved_name_worker: Option<TargetWorker>,
+    #[serde(skip)]
+    pub resolved_kind_worker: Option<TargetWorker>,
     #[serde(skip)]
     pub trusted_worker_seen_at: std::collections::BTreeMap<TargetWorker, String>,
     pub first_seen_at: String,

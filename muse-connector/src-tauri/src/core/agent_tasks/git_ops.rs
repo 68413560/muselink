@@ -1,11 +1,14 @@
 //! Git 基线公证、隔离 Worktree 生命周期与漂移护栏检测。
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use std::{io, thread};
+
+use sha2::{Digest, Sha256};
 
 use super::super::access::reject_reparse_ancestors;
 use super::super::audit::now_iso;
@@ -31,6 +34,8 @@ const SENSITIVE_FILENAMES: &[&str] = &[
 
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const PATCH_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_SOURCE_UNTRACKED_FILES: usize = 256;
+const MAX_SOURCE_UNTRACKED_BYTES: u64 = 16 * 1024 * 1024;
 pub const INCOMPLETE_EVIDENCE_WARNING: &str = "Git evidence collection was incomplete (command failed, timed out, exceeded a limit, or encountered non-UTF-8 paths); verify repository changes manually before accepting";
 
 fn mark_evidence_incomplete(evidence: &mut GitEvidence) {
@@ -69,7 +74,12 @@ impl GitDeadline {
             _ => 10,
         };
         let limit = match args {
-            ["format-patch", ..] | ["diff", "HEAD" | "--no-color", ..] => PATCH_LIMIT,
+            ["format-patch", ..]
+            | [
+                "diff",
+                "HEAD" | "--no-color" | "--cached" | "--no-ext-diff",
+                ..,
+            ] => PATCH_LIMIT,
             _ => OUTPUT_LIMIT,
         };
         let end = self.0.min(Instant::now() + Duration::from_secs(seconds));
@@ -384,6 +394,187 @@ pub fn capture_dirty_files(cwd: &Path) -> Option<Vec<String>> {
     (!invalid).then(|| paths.into_iter().collect())
 }
 
+/// 托管隔离副本模式的主仓库双向快照（HEAD + 脏路径清单 + 内容指纹）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedSourceSnapshot {
+    pub dirty_files: Vec<String>,
+    pub head_commit: String,
+    pub dirty_fingerprint: String,
+}
+
+fn collect_untracked_porcelain_paths(output: &[u8]) -> Option<BTreeSet<String>> {
+    let mut untracked = BTreeSet::new();
+    let mut iter = output.split(|&b| b == 0);
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if x == b'?' && y == b'?' {
+            let path = std::str::from_utf8(&entry[3..]).ok()?;
+            if path.is_empty() {
+                return None;
+            }
+            untracked.insert(path.to_owned());
+        } else if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let orig = iter.next()?;
+            std::str::from_utf8(orig).ok()?;
+        }
+    }
+    Some(untracked)
+}
+
+fn is_safe_repo_rel_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn hash_bytes_framed(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hasher.update(tag);
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// 采集托管隔离副本所对应主仓库的双向快照：
+/// - 完整 HEAD commit SHA（用于检测源分支提交/切换）
+/// - `git status --porcelain=v1 -z -uall` 精确字节
+/// - 非空脏状态下的 staged / worktree `--no-ext-diff --binary` diff 字节
+/// - 有界数量与总体积内的未跟踪文件/符号链接内容哈希
+///
+/// 任一命令失败、超限、遇到非 UTF-8 路径或未跟踪目录（如嵌套子仓库）均返回 `None`（fail-closed）。
+pub fn capture_managed_source_snapshot(source_cwd: &Path) -> Option<ManagedSourceSnapshot> {
+    let deadline = GitDeadline::after(20);
+    let repo_root = deadline.text(source_cwd, &["rev-parse", "--show-toplevel"])?;
+    let head_commit = deadline.text(source_cwd, &["rev-parse", "--verify", "HEAD"])?;
+    let status_out = deadline
+        .cmd(source_cwd, &["status", "--porcelain=v1", "-z", "-uall"])
+        .ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let (dirty_set, invalid) = parse_porcelain_paths_checked(&status_out.stdout);
+    if invalid {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"muselink-source-snapshot-v1\0");
+    hash_bytes_framed(&mut hasher, b"status\0", &status_out.stdout);
+
+    if status_out.stdout.is_empty() {
+        hasher.update(b"clean\0");
+    } else {
+        let cached_diff = deadline
+            .cmd(
+                source_cwd,
+                &["diff", "--cached", "--no-ext-diff", "--binary"],
+            )
+            .ok()?;
+        if !cached_diff.status.success() {
+            return None;
+        }
+        hash_bytes_framed(&mut hasher, b"cached\0", &cached_diff.stdout);
+
+        let worktree_diff = deadline
+            .cmd(source_cwd, &["diff", "--no-ext-diff", "--binary"])
+            .ok()?;
+        if !worktree_diff.status.success() {
+            return None;
+        }
+        hash_bytes_framed(&mut hasher, b"worktree\0", &worktree_diff.stdout);
+
+        let untracked = collect_untracked_porcelain_paths(&status_out.stdout)?;
+        if untracked.len() > MAX_SOURCE_UNTRACKED_FILES {
+            return None;
+        }
+        let root_path = Path::new(&repo_root);
+        let mut total_bytes: u64 = 0;
+        let mut buf = [0u8; 16 * 1024];
+        for rel in untracked {
+            if !is_safe_repo_rel_path(&rel) {
+                return None;
+            }
+            let full = root_path.join(&rel);
+            let meta = std::fs::symlink_metadata(&full).ok()?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&full).ok()?;
+                hasher.update(b"symlink\0");
+                hash_bytes_framed(&mut hasher, b"path\0", rel.as_bytes());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    hash_bytes_framed(&mut hasher, b"target\0", target.as_os_str().as_bytes());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::ffi::OsStrExt;
+                    let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+                    hasher.update(b"target\0");
+                    hasher.update(((wide.len() * 2) as u64).to_le_bytes());
+                    for unit in wide {
+                        hasher.update(unit.to_le_bytes());
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    hash_bytes_framed(
+                        &mut hasher,
+                        b"target\0",
+                        target.to_string_lossy().as_bytes(),
+                    );
+                }
+            } else if ft.is_file() {
+                if total_bytes.saturating_add(meta.len()) > MAX_SOURCE_UNTRACKED_BYTES {
+                    return None;
+                }
+                let mut file = File::open(&full).ok()?;
+                let mut file_bytes: u64 = 0;
+                hasher.update(b"file\0");
+                hash_bytes_framed(&mut hasher, b"path\0", rel.as_bytes());
+                loop {
+                    let n = match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    };
+                    let n_u64 = n as u64;
+                    total_bytes = total_bytes.checked_add(n_u64)?;
+                    if total_bytes > MAX_SOURCE_UNTRACKED_BYTES {
+                        return None;
+                    }
+                    file_bytes = file_bytes.saturating_add(n_u64);
+                    hasher.update(&buf[..n]);
+                }
+                hasher.update(file_bytes.to_le_bytes());
+            } else {
+                // Untracked directory (e.g. nested git repo) or special file: fail closed.
+                return None;
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    Some(ManagedSourceSnapshot {
+        dirty_files: dirty_set.into_iter().collect(),
+        head_commit,
+        dirty_fingerprint: format!("sha256-{digest:x}"),
+    })
+}
+
+/// 为托管隔离副本基线附着主仓库双向快照；采集失败时标记 `baseline_complete = Some(false)`。
+pub fn attach_managed_source_baseline(baseline: &mut GitBaseline, source_cwd: &Path) {
+    if let Some(snap) = capture_managed_source_snapshot(source_cwd) {
+        baseline.source_preexisting_dirty_files = Some(snap.dirty_files);
+        baseline.source_head_commit = Some(snap.head_commit);
+        baseline.source_dirty_fingerprint = Some(snap.dirty_fingerprint);
+    } else {
+        baseline.baseline_complete = Some(false);
+    }
+}
+
 /// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
 pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     let captured_at = now_iso();
@@ -413,6 +604,8 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
         base_commit,
         preexisting_dirty_files: dirty_opt.unwrap_or_default(),
         source_preexisting_dirty_files: None,
+        source_head_commit: None,
+        source_dirty_fingerprint: None,
         baseline_complete: (!complete).then_some(false),
         started_unborn: confirmed_empty,
         captured_at,
@@ -764,7 +957,9 @@ pub fn collect_git_evidence(
     let mut collection_complete = status_out.is_some()
         && baseline.baseline_complete != Some(false)
         && (workspace_mode != WorkspaceMode::ManagedWorktree
-            || baseline.source_preexisting_dirty_files.is_some())
+            || (baseline.source_preexisting_dirty_files.is_some()
+                && baseline.source_head_commit.is_some()
+                && baseline.source_dirty_fingerprint.is_some()))
         && match unborn {
             Some(true) => true,
             Some(false) => {
@@ -955,8 +1150,8 @@ pub fn collect_git_evidence(
     }
 }
 
-/// 托管隔离副本模式纵深防线：比对主仓库当前脏文件与任务创建副本时的初始快照，
-/// 若主仓库在任务执行期间被意外写入（如外部 Agent 绕过隔离副本直接写回原目录），立即追加漂移警告。
+/// 托管隔离副本模式纵深防线：双向核对主仓库当前 HEAD 与内容指纹快照，
+/// 检测新增脏文件、预存脏文件被原地改写/回滚/删除、以及主仓库 HEAD 变动。
 pub fn check_managed_source_repo_drift(
     evidence: &mut GitEvidence,
     source_cwd: &Path,
@@ -965,25 +1160,57 @@ pub fn check_managed_source_repo_drift(
     if evidence.workspace_mode != WorkspaceMode::ManagedWorktree {
         return;
     }
-    let Some(ref preexisting) = baseline.source_preexisting_dirty_files else {
+    let (Some(preexisting), Some(expected_head), Some(expected_fp)) = (
+        baseline.source_preexisting_dirty_files.as_ref(),
+        baseline.source_head_commit.as_ref(),
+        baseline.source_dirty_fingerprint.as_ref(),
+    ) else {
         mark_evidence_incomplete(evidence);
         return;
     };
-    let Some(current_dirty) = capture_dirty_files(source_cwd) else {
+    let Some(current) = capture_managed_source_snapshot(source_cwd) else {
         mark_evidence_incomplete(evidence);
         return;
     };
+    if current.head_commit != *expected_head {
+        let old_short = &expected_head[..expected_head.len().min(12)];
+        let new_short = &current.head_commit[..current.head_commit.len().min(12)];
+        evidence.drift_warnings.push(format!(
+            "Primary repository HEAD changed outside isolated worktree ({old_short} -> {new_short})"
+        ));
+    }
     let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
-    let unexpected: Vec<String> = current_dirty
-        .into_iter()
-        .filter(|p| !pre_set.contains(p.as_str()))
+    let cur_set: BTreeSet<&str> = current.dirty_files.iter().map(String::as_str).collect();
+    let added: Vec<&str> = current
+        .dirty_files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !pre_set.contains(p))
         .collect();
-    if !unexpected.is_empty() {
+    let removed: Vec<&str> = preexisting
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !cur_set.contains(p))
+        .collect();
+    if !added.is_empty() {
         evidence.drift_warnings.push(format!(
             "Primary repository modified outside isolated worktree ({}): {}",
-            unexpected.len(),
-            unexpected.join(", ")
+            added.len(),
+            added.join(", ")
         ));
+    }
+    if !removed.is_empty() {
+        evidence.drift_warnings.push(format!(
+            "Primary repository preexisting dirty files reverted or removed outside isolated worktree ({}): {}",
+            removed.len(),
+            removed.join(", ")
+        ));
+    }
+    if current.dirty_fingerprint != *expected_fp && added.is_empty() && removed.is_empty() {
+        evidence.drift_warnings.push(
+            "Primary repository preexisting dirty files or index state modified outside isolated worktree"
+                .to_owned(),
+        );
     }
 }
 
@@ -2325,6 +2552,8 @@ mod tests {
         FAKE_GIT.set(Some(|cwd, _| hang(cwd, "sleep")));
         let base = GitBaseline {
             source_preexisting_dirty_files: Some(vec![]),
+            source_head_commit: Some("0123456789abcdef".into()),
+            source_dirty_fingerprint: Some("sha256-fixture".into()),
             ..Default::default()
         };
         let mut evidence = GitEvidence {
@@ -2504,6 +2733,8 @@ mod tests {
             base_commit: Some("abc1234".into()),
             preexisting_dirty_files: Vec::new(),
             source_preexisting_dirty_files: None,
+            source_head_commit: None,
+            source_dirty_fingerprint: None,
             baseline_complete: None,
             started_unborn: false,
             captured_at: String::new(),
@@ -2546,6 +2777,8 @@ mod tests {
         assert_eq!(capture_baseline(&dir.0).baseline_complete, Some(false));
         let mut invalid_source = complete_base.clone();
         invalid_source.source_preexisting_dirty_files = Some(vec!["bad_�.txt".into()]);
+        invalid_source.source_head_commit = Some("abc1234".into());
+        invalid_source.source_dirty_fingerprint = Some("sha256-fixture".into());
         ev_wt.collection_complete = true;
         ev_wt.evidence_complete = Some(true);
         ev_wt.drift_warnings.clear();

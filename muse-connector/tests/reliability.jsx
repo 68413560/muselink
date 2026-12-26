@@ -208,6 +208,18 @@ window.renderQA = (patch) => {
         return { ok: true, data: { removed: state.clearRemoved ?? 2 } };
       }
       if (command === "batch_accept_agent_tasks") {
+        if (Array.isArray(state.batchAcceptOutcomes) && state.batchAcceptOutcomes.length > 0) {
+          const step = state.batchAcceptOutcomes.shift();
+          if (step.defer) {
+            return new Promise((resolve, reject) => {
+              window.pendingBatchAccept ??= [];
+              window.pendingBatchAccept.push({ resolve, reject });
+            });
+          }
+          if (step.throwError) throw new Error(step.throwError);
+          if (step.ok === false) return { ok: false, error: step.error ?? "batch failed" };
+          return { ok: true, data: step.data };
+        }
         return {
           ok: true,
           data: state.batchAcceptOutcome ?? {

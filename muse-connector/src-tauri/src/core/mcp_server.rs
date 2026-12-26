@@ -380,12 +380,14 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .get("clientInfo")
                 .and_then(|c| c.get("name"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.chars().any(char::is_control))
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let raw_title = params
                 .get("clientInfo")
                 .and_then(|c| c.get("title"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.chars().any(char::is_control))
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let from_client_info = resolve_initialize_client_name(raw_name, raw_title);
@@ -909,10 +911,11 @@ fn validate_handoff_arrays(
 
 fn worker_kind_arg(value: &Value) -> Result<&str, String> {
     let raw = value.as_str().ok_or("worker_kind must be a string")?;
-    if raw.chars().any(char::is_control) || raw.trim().is_empty() {
+    let trimmed = raw.trim();
+    if raw.chars().any(char::is_control) || trimmed.is_empty() || trimmed.len() > 64 {
         return Err("invalid worker_kind".into());
     }
-    Ok(raw.trim())
+    Ok(trimmed)
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1279,8 +1282,9 @@ mod tests {
 
     #[test]
     fn worker_kind_rejects_control_chars_before_trimming() {
-        for raw in ["\tcursor", "cursor\n", "cur\rsor", "  "] {
-            assert!(worker_kind_arg(&json!(raw)).is_err());
+        let too_long = format!("dsh{}x", " ".repeat(62));
+        for raw in ["\tcursor", "cursor\n", "cur\rsor", "ds\0h", "  ", &too_long] {
+            assert!(worker_kind_arg(&json!(raw)).is_err(), "{raw:?}");
         }
         assert_eq!(worker_kind_arg(&json!(" cursor ")).unwrap(), "cursor");
         assert_eq!(worker_kind_arg(&json!("curser")).unwrap(), "curser");

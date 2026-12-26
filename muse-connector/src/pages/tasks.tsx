@@ -318,6 +318,9 @@ export default function TasksPage({
     resultSummary: {
       acceptedCount: number;
       skipped: Array<{ taskId: string; title: string; reason: string }>;
+      uncertain: Array<{ taskId: string; title: string }>;
+      unsent: Array<{ taskId: string; title: string }>;
+      errorMessage?: string;
     } | null;
   } | null>(null);
 
@@ -1192,6 +1195,33 @@ export default function TasksPage({
       ),
     [canvasTasks],
   );
+  const visibleSelectedEntries = useMemo(() => {
+    if (!batchAcceptDialog || batchAcceptDialog.resultSummary) return [];
+    const currentById = new Map(
+      awaitingReviewTasksInSpace.map((item) => [item.task_id, item]),
+    );
+    const out: Array<{
+      task_id: string;
+      expected_space_id: string;
+      expected_change_seq: number;
+    }> = [];
+    for (const [taskId, snap] of Object.entries(batchAcceptDialog.selected)) {
+      const cur = currentById.get(taskId);
+      if (
+        cur &&
+        cur.space_id === snap.spaceId &&
+        cur.last_change_seq === snap.lastChangeSeq
+      ) {
+        out.push({
+          task_id: taskId,
+          expected_space_id: snap.spaceId,
+          expected_change_seq: snap.lastChangeSeq,
+        });
+      }
+    }
+    return out;
+  }, [batchAcceptDialog, awaitingReviewTasksInSpace]);
+  const isBatchAcceptSubmitting = Boolean(batchAcceptDialog?.submitting);
   const openBatchAcceptDialog = () => {
     const selected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
     for (const item of awaitingReviewTasksInSpace) {
@@ -1219,6 +1249,7 @@ export default function TasksPage({
   useEffect(() => {
     setBatchAcceptDialog((prev) => {
       if (!prev || prev.submitting || prev.resultSummary) return prev;
+      if (prev.spaceId !== selectedSpaceId) return null;
       const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
       const entries = Object.entries(prev.selected);
       let pruned = false;
@@ -1233,7 +1264,7 @@ export default function TasksPage({
       }
       return pruned ? { ...prev, selected: nextSelected, changedNotice: true } : prev;
     });
-  }, [awaitingReviewTasksInSpace]);
+  }, [awaitingReviewTasksInSpace, selectedSpaceId, isBatchAcceptSubmitting]);
   const formatSkipReason = (reason: string) => {
     switch (reason) {
       case "space_changed":
@@ -1256,19 +1287,19 @@ export default function TasksPage({
   };
   const confirmBatchAccept = async () => {
     if (!batchAcceptDialog || batchAcceptDialog.submitting) return;
-    const items = Object.entries(batchAcceptDialog.selected).map(([task_id, snap]) => ({
-      task_id,
-      expected_space_id: snap.spaceId,
-      expected_change_seq: snap.lastChangeSeq,
-    }));
+    const items = visibleSelectedEntries;
     if (items.length === 0) return;
+    const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
     setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: true } : null));
     const CHUNK_SIZE = 50;
     const acceptedIds: string[] = [];
     const allSkipped: BatchAcceptOutcome["skipped"] = [];
-    let failed = false;
+    let failedChunkIndex: number | null = null;
+    let currentChunkIndex = 0;
+    let errorMessage: string | undefined;
     try {
       for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        currentChunkIndex = i;
         const chunk = items.slice(i, i + CHUNK_SIZE);
         const res = await bridge.run<BatchAcceptOutcome>(
           t("正在批量验收任务"),
@@ -1277,56 +1308,90 @@ export default function TasksPage({
           undefined,
         );
         if (!res.ok) {
-          failed = true;
+          failedChunkIndex = i;
+          errorMessage = res.error || t("请求失败");
           break;
         }
         acceptedIds.push(...res.data.accepted_ids);
         allSkipped.push(...res.data.skipped);
       }
-      const accepted = acceptedIds.length;
-      const skipped = allSkipped.length;
-      if (failed) {
-        if (accepted > 0 || skipped > 0) {
-          await loadTasks();
-        }
-        setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
-        return;
-      }
-      if (skipped > 0) {
-        const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
-        const skippedEntries = allSkipped.map((s) => ({
-          taskId: s.task_id,
-          title: titleById.get(s.task_id) ?? s.task_id,
-          reason: formatSkipReason(s.reason),
-        }));
-        if (accepted === 0) {
-          toast.warning(t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skipped));
-        } else {
-          toast.warning(
-            t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skipped),
-          );
-        }
-        setBatchAcceptDialog((prev) =>
-          prev
-            ? {
-                ...prev,
-                submitting: false,
-                resultSummary: { acceptedCount: accepted, skipped: skippedEntries },
-              }
-            : null,
-        );
-        await loadTasks();
-        return;
-      }
-      toast.success(t("已验收 {0} 条任务", accepted));
-      setBatchAcceptDialog(null);
-      await loadTasks();
-    } catch {
-      if (acceptedIds.length > 0 || allSkipped.length > 0) {
-        await loadTasks();
-      }
-      setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
+    } catch (err) {
+      failedChunkIndex = currentChunkIndex;
+      errorMessage = err instanceof Error ? err.message : String(err);
     }
+    await loadTasks();
+    if (!mountedRef.current) return;
+    const accepted = acceptedIds.length;
+    const skippedEntries = allSkipped.map((s) => ({
+      taskId: s.task_id,
+      title: titleById.get(s.task_id) ?? s.task_id,
+      reason: formatSkipReason(s.reason),
+    }));
+    if (failedChunkIndex !== null) {
+      const uncertain = items
+        .slice(failedChunkIndex, failedChunkIndex + CHUNK_SIZE)
+        .map((it) => ({
+          taskId: it.task_id,
+          title: titleById.get(it.task_id) ?? it.task_id,
+        }));
+      const unsent = items.slice(failedChunkIndex + CHUNK_SIZE).map((it) => ({
+        taskId: it.task_id,
+        title: titleById.get(it.task_id) ?? it.task_id,
+      }));
+      toast.warning(
+        t(
+          "批量验收中断：已验收 {0} 条，跳过 {1} 条，未确认 {2} 条，未发送 {3} 条",
+          accepted,
+          skippedEntries.length,
+          uncertain.length,
+          unsent.length,
+        ),
+      );
+      setBatchAcceptDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              resultSummary: {
+                acceptedCount: accepted,
+                skipped: skippedEntries,
+                uncertain,
+                unsent,
+                errorMessage,
+              },
+            }
+          : null,
+      );
+      return;
+    }
+    if (skippedEntries.length > 0) {
+      if (accepted === 0) {
+        toast.warning(
+          t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skippedEntries.length),
+        );
+      } else {
+        toast.warning(
+          t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skippedEntries.length),
+        );
+      }
+      setBatchAcceptDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              resultSummary: {
+                acceptedCount: accepted,
+                skipped: skippedEntries,
+                uncertain: [],
+                unsent: [],
+              },
+            }
+          : null,
+      );
+      return;
+    }
+    toast.success(t("已验收 {0} 条任务", accepted));
+    setBatchAcceptDialog(null);
   };
   const pendingApprovalTasksInSpace = useMemo(
     () => canvasTasks.filter((item) => item.status === "awaiting_approval"),
@@ -2062,34 +2127,88 @@ export default function TasksPage({
             </DialogTitle>
             <DialogDescription>
               {batchAcceptDialog?.resultSummary
-                ? t(
-                    "已验收 {0} 条，以下 {1} 条任务被跳过，请按任务编号核对原因：",
-                    batchAcceptDialog.resultSummary.acceptedCount,
-                    batchAcceptDialog.resultSummary.skipped.length,
-                  )
+                ? batchAcceptDialog.resultSummary.uncertain.length > 0 ||
+                  batchAcceptDialog.resultSummary.unsent.length > 0
+                  ? t(
+                      "已验收 {0} 条，跳过 {1} 条，结果未确认 {2} 条，未发送 {3} 条。未确认批次可能已部分生效，请先核对最新状态再决定是否重试。",
+                      batchAcceptDialog.resultSummary.acceptedCount,
+                      batchAcceptDialog.resultSummary.skipped.length,
+                      batchAcceptDialog.resultSummary.uncertain.length,
+                      batchAcceptDialog.resultSummary.unsent.length,
+                    )
+                  : t(
+                      "已验收 {0} 条，以下 {1} 条任务被跳过，请按任务编号核对原因：",
+                      batchAcceptDialog.resultSummary.acceptedCount,
+                      batchAcceptDialog.resultSummary.skipped.length,
+                    )
                 : t("勾选确认验收的任务；存在代码漂移警告的任务默认不勾选，建议先打开核对。")}
             </DialogDescription>
           </DialogHeader>
           {batchAcceptDialog?.resultSummary ? (
-            <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1" data-testid="batch-accept-skipped-list">
-              {batchAcceptDialog.resultSummary.skipped.map((entry) => (
-                <div
-                  key={entry.taskId}
-                  className="flex items-start justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs"
-                >
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    <span className="truncate font-medium text-foreground">
-                      {entry.title}
-                    </span>
-                    <span className="font-mono text-[11px] break-all text-muted-foreground">
-                      {entry.taskId}
-                    </span>
+            <div className="flex flex-col gap-2">
+              {batchAcceptDialog.resultSummary.errorMessage ? (
+                <p role="alert" className="rounded-md border border-danger-border bg-danger-surface/60 px-2.5 py-1.5 text-[11px] break-all text-danger-foreground">
+                  {batchAcceptDialog.resultSummary.errorMessage}
+                </p>
+              ) : null}
+              <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1" data-testid="batch-accept-skipped-list">
+                {batchAcceptDialog.resultSummary.skipped.map((entry) => (
+                  <div
+                    key={`skip-${entry.taskId}`}
+                    className="flex items-start justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {entry.reason}
+                    </Badge>
                   </div>
-                  <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                    {entry.reason}
-                  </Badge>
-                </div>
-              ))}
+                ))}
+                {batchAcceptDialog.resultSummary.uncertain.map((entry) => (
+                  <div
+                    key={`uncertain-${entry.taskId}`}
+                    data-testid="batch-accept-uncertain-item"
+                    className="flex items-start justify-between gap-2 rounded-md border border-danger-border/60 bg-danger-surface/30 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="danger" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("结果未确认")}
+                    </Badge>
+                  </div>
+                ))}
+                {batchAcceptDialog.resultSummary.unsent.map((entry) => (
+                  <div
+                    key={`unsent-${entry.taskId}`}
+                    data-testid="batch-accept-unsent-item"
+                    className="flex items-start justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("未发送")}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
             </div>
           ) : batchAcceptDialog ? (
             <div className="flex flex-col gap-2">
@@ -2176,14 +2295,11 @@ export default function TasksPage({
                   disabled={
                     !batchAcceptDialog ||
                     batchAcceptDialog.submitting ||
-                    Object.keys(batchAcceptDialog.selected).length === 0
+                    visibleSelectedEntries.length === 0
                   }
                   onClick={() => void confirmBatchAccept()}
                 >
-                  {t(
-                    "验收已选（{0}）",
-                    batchAcceptDialog ? Object.keys(batchAcceptDialog.selected).length : 0,
-                  )}
+                  {t("验收已选（{0}）", visibleSelectedEntries.length)}
                 </Button>
               </>
             )}
