@@ -2593,6 +2593,27 @@ test("Phase 3: batch accept dialog preselects only clean delivered tasks and pru
   assert.equal(await skippedList.getByText("Duplicate Task").count(), 2);
   await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
   await dialog.waitFor({ state: "hidden" });
+
+  // 5. >50 selected tasks automatically chunk into 50 + 5 backend calls without exceeding backend limit.
+  const manyTasks = Array.from({ length: 55 }, (_, i) =>
+    mkReviewTask(`tsk_chunk_${i}`, `Chunk Task ${i}`, 100 + i, mkResult(`tsk_chunk_${i}`, [])),
+  );
+  const callsBeforeChunk = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  await update({
+    taskRows: manyTasks,
+    batchAcceptOutcome: { accepted_ids: ["ok"], skipped: [] },
+  });
+  await page.evaluate(() => window.emitTasksChanged(160));
+  await page.getByRole("button", { name: "批量验收（55）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（55）" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const chunkCalls = (await calls())
+    .filter((c) => c.command === "batch_accept_agent_tasks")
+    .slice(callsBeforeChunk);
+  assert.equal(chunkCalls.length, 2);
+  assert.equal(chunkCalls[0].args.items.length, 50);
+  assert.equal(chunkCalls[1].args.items.length, 5);
 });
 
 test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {

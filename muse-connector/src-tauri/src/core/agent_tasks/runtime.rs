@@ -264,7 +264,6 @@ fn evaluate_auto_accept_gate(
     result: &TaskResult,
     existing_side_effects: &[SideEffectRecord],
     irreversible_side_effects_dropped: u32,
-    source_preexisting_dirty: Option<&[String]>,
 ) -> Result<(), Vec<&'static str>> {
     let git = &result.git_evidence;
     let mut reasons = Vec::new();
@@ -274,10 +273,7 @@ fn evaluate_auto_accept_gate(
     if git.evidence_complete != Some(true) {
         reasons.push("evidence_incomplete");
     }
-    if !git.preexisting_dirty_files.is_empty()
-        || (git.workspace_mode == WorkspaceMode::ManagedWorktree
-            && source_preexisting_dirty.is_some_and(|s| !s.is_empty()))
-    {
+    if !git.preexisting_dirty_files.is_empty() {
         reasons.push("preexisting_dirty_baseline");
     }
     if !git.drift_warnings.is_empty() {
@@ -4946,7 +4942,6 @@ impl AgentTaskRuntime {
                 &result,
                 &record.side_effects,
                 record.irreversible_side_effects_dropped,
-                baseline.source_preexisting_dirty_files.as_deref(),
             )
         });
         result.checklist.truncate(24);
@@ -7078,7 +7073,7 @@ mod tests {
             "{:?}",
             result.git_evidence
         );
-        assert_eq!(evaluate_auto_accept_gate(&result, &[], 0, None), Ok(()));
+        assert_eq!(evaluate_auto_accept_gate(&result, &[], 0), Ok(()));
         let detail = rt.get_task_detail(id).unwrap();
         assert!(detail.result_ack_required && detail.result_acked_at.is_none());
         let events = detail.events;
@@ -7256,13 +7251,12 @@ mod tests {
             events.last().unwrap().detail.as_deref(),
             Some("checklist_not_passed, irreversible_side_effects")
         );
-        assert!(evaluate_auto_accept_gate(&result, &[], 0, None).is_ok());
+        assert!(evaluate_auto_accept_gate(&result, &[], 0).is_ok());
         let record = rt.current_state().tasks[&id].clone();
         let cases = [
             "git_unavailable",
             "evidence_incomplete",
             "evidence_incomplete",
-            "preexisting_dirty_baseline",
             "preexisting_dirty_baseline",
             "drift_warnings_present",
             "sensitive_paths_touched",
@@ -7278,34 +7272,24 @@ mod tests {
             let mut r = result.clone();
             let mut existing_effects: Vec<SideEffectRecord> = Vec::new();
             let mut dropped_irrev = 0u32;
-            let mut source_dirty: Option<Vec<String>> = None;
             let git = &mut r.git_evidence;
             match idx {
                 0 => git.git_available = false,
                 1 => git.evidence_complete = None,
                 2 => git.evidence_complete = Some(false),
                 3 => git.preexisting_dirty_files.push("dirty.txt".into()),
-                4 => {
-                    git.workspace_mode = WorkspaceMode::ManagedWorktree;
-                    source_dirty = Some(vec!["src/main.rs".into()]);
-                }
-                5 => git.drift_warnings.push("secret".into()),
-                6 => git.sensitive_paths_touched.push("secret".into()),
-                7 => git.out_of_scope_paths_touched.push("secret".into()),
-                8 => r.unverified.push("secret".into()),
-                9 => r.checklist[0].status = ChecklistStatus::Failed,
-                10 => r.checklist[0].status = ChecklistStatus::Blocked,
-                11 => r.side_effects.push(effect.clone()),
-                12 => existing_effects.push(effect.clone()),
+                4 => git.drift_warnings.push("secret".into()),
+                5 => git.sensitive_paths_touched.push("secret".into()),
+                6 => git.out_of_scope_paths_touched.push("secret".into()),
+                7 => r.unverified.push("secret".into()),
+                8 => r.checklist[0].status = ChecklistStatus::Failed,
+                9 => r.checklist[0].status = ChecklistStatus::Blocked,
+                10 => r.side_effects.push(effect.clone()),
+                11 => existing_effects.push(effect.clone()),
                 _ => dropped_irrev = 1,
             }
             let mut task = record.clone();
-            let gate = evaluate_auto_accept_gate(
-                &r,
-                &existing_effects,
-                dropped_irrev,
-                source_dirty.as_deref(),
-            );
+            let gate = evaluate_auto_accept_gate(&r, &existing_effects, dropped_irrev);
             assert_eq!(gate, Err(vec![reason]));
             rt.apply_auto_accept(&mut task, &mut r, gate);
             assert_eq!(task.status, AgentTaskStatus::AwaitingReview);
@@ -7413,6 +7397,22 @@ mod tests {
                 .last()
                 .and_then(|e| e.detail.as_deref())
                 .is_some_and(|d| d.contains("preexisting_dirty_baseline"))
+        );
+
+        // ManagedWorktree isolates from main-checkout uncommitted edits: a clean worktree task still auto-accepts.
+        let mut wt_req = v075_request("managed-wt-dirty-main");
+        wt_req.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+        let (_, view4) = rt.submit_task(&p, wt_req, "local").unwrap();
+        let id4 = view4.task_id;
+        let claimed4 = rt.claim_task(&id4, worker(), None).unwrap();
+        let src_dir = PathBuf::from(&claimed4.effective_cwd).join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("clean_wt.txt"), "worktree edit\n").unwrap();
+        let res4 = rt.submit_result(&id4, "worker-1", result_input()).unwrap();
+        assert_eq!(
+            res4.status,
+            AgentTaskStatus::Completed,
+            "clean ManagedWorktree should auto-accept even when main checkout has preexisting dirty files"
         );
 
         std::fs::remove_dir_all(base).unwrap();

@@ -204,7 +204,7 @@ impl AgentTaskRuntime {
         limit: Option<usize>,
     ) -> Value {
         let limit = limit.unwrap_or(50).clamp(1, 100);
-        let st = self.state.lock().unwrap();
+        let st = self.current_state();
         let mut pending: Vec<_> = st
             .tasks
             .values()

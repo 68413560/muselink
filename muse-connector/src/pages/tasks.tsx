@@ -1217,27 +1217,23 @@ export default function TasksPage({
     });
   };
   useEffect(() => {
-    if (!batchAcceptDialog || batchAcceptDialog.submitting || batchAcceptDialog.resultSummary) return;
-    const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
-    const entries = Object.entries(batchAcceptDialog.selected);
-    let pruned = false;
-    const nextSelected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
-    for (const [taskId, snap] of entries) {
-      const cur = currentById.get(taskId);
-      if (cur && cur.space_id === snap.spaceId && cur.last_change_seq === snap.lastChangeSeq) {
-        nextSelected[taskId] = snap;
-      } else {
-        pruned = true;
+    setBatchAcceptDialog((prev) => {
+      if (!prev || prev.submitting || prev.resultSummary) return prev;
+      const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
+      const entries = Object.entries(prev.selected);
+      let pruned = false;
+      const nextSelected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+      for (const [taskId, snap] of entries) {
+        const cur = currentById.get(taskId);
+        if (cur && cur.space_id === snap.spaceId && cur.last_change_seq === snap.lastChangeSeq) {
+          nextSelected[taskId] = snap;
+        } else {
+          pruned = true;
+        }
       }
-    }
-    if (pruned) {
-      setBatchAcceptDialog((prev) =>
-        prev && !prev.submitting && !prev.resultSummary
-          ? { ...prev, selected: nextSelected, changedNotice: true }
-          : prev,
-      );
-    }
-  }, [awaitingReviewTasksInSpace, batchAcceptDialog]);
+      return pruned ? { ...prev, selected: nextSelected, changedNotice: true } : prev;
+    });
+  }, [awaitingReviewTasksInSpace]);
   const formatSkipReason = (reason: string) => {
     switch (reason) {
       case "space_changed":
@@ -1267,49 +1263,68 @@ export default function TasksPage({
     }));
     if (items.length === 0) return;
     setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: true } : null));
+    const CHUNK_SIZE = 50;
+    const acceptedIds: string[] = [];
+    const allSkipped: BatchAcceptOutcome["skipped"] = [];
+    let failed = false;
     try {
-      const res = await bridge.run<BatchAcceptOutcome>(
-        t("正在批量验收任务"),
-        "batch_accept_agent_tasks",
-        { items, note: null },
-        undefined,
-      );
-      if (res.ok) {
-        const accepted = res.data.accepted_ids.length;
-        const skipped = res.data.skipped.length;
-        if (skipped > 0) {
-          const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
-          const skippedEntries = res.data.skipped.map((s) => ({
-            taskId: s.task_id,
-            title: titleById.get(s.task_id) ?? s.task_id,
-            reason: formatSkipReason(s.reason),
-          }));
-          if (accepted === 0) {
-            toast.warning(t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skipped));
-          } else {
-            toast.warning(
-              t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skipped),
-            );
-          }
-          setBatchAcceptDialog((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  submitting: false,
-                  resultSummary: { acceptedCount: accepted, skipped: skippedEntries },
-                }
-              : null,
-          );
-          await loadTasks();
-          return;
+      for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        const chunk = items.slice(i, i + CHUNK_SIZE);
+        const res = await bridge.run<BatchAcceptOutcome>(
+          t("正在批量验收任务"),
+          "batch_accept_agent_tasks",
+          { items: chunk, note: null },
+          undefined,
+        );
+        if (!res.ok) {
+          failed = true;
+          break;
         }
-        toast.success(t("已验收 {0} 条任务", accepted));
-        setBatchAcceptDialog(null);
-        await loadTasks();
-      } else {
-        setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
+        acceptedIds.push(...res.data.accepted_ids);
+        allSkipped.push(...res.data.skipped);
       }
+      const accepted = acceptedIds.length;
+      const skipped = allSkipped.length;
+      if (failed) {
+        if (accepted > 0 || skipped > 0) {
+          await loadTasks();
+        }
+        setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
+        return;
+      }
+      if (skipped > 0) {
+        const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
+        const skippedEntries = allSkipped.map((s) => ({
+          taskId: s.task_id,
+          title: titleById.get(s.task_id) ?? s.task_id,
+          reason: formatSkipReason(s.reason),
+        }));
+        if (accepted === 0) {
+          toast.warning(t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skipped));
+        } else {
+          toast.warning(
+            t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skipped),
+          );
+        }
+        setBatchAcceptDialog((prev) =>
+          prev
+            ? {
+                ...prev,
+                submitting: false,
+                resultSummary: { acceptedCount: accepted, skipped: skippedEntries },
+              }
+            : null,
+        );
+        await loadTasks();
+        return;
+      }
+      toast.success(t("已验收 {0} 条任务", accepted));
+      setBatchAcceptDialog(null);
+      await loadTasks();
     } catch {
+      if (acceptedIds.length > 0 || allSkipped.length > 0) {
+        await loadTasks();
+      }
       setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
     }
   };
