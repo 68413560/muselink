@@ -90,8 +90,15 @@ pub(crate) enum TimedRevokeTarget<'a> {
     All,
 }
 
-pub(crate) fn full_single_token_error() -> String {
-    crate::profile::msg(
+const ALL_LANGUAGES: [crate::profile::Language; 4] = [
+    crate::profile::Language::Chinese,
+    crate::profile::Language::English,
+    crate::profile::Language::Japanese,
+    crate::profile::Language::Korean,
+];
+
+fn full_single_token_error_in(lang: crate::profile::Language) -> &'static str {
+    lang.text(
         "完全放行仅支持逐个 Muse 令牌单独开启",
         "Full auto-approve can only be enabled for one Muse token at a time",
         "完全自動承認は Muse トークンごとに 1 つずつ有効にする必要があります",
@@ -99,12 +106,40 @@ pub(crate) fn full_single_token_error() -> String {
     )
 }
 
-pub(crate) fn full_other_token_active_error() -> String {
-    crate::profile::msg(
+fn full_other_token_active_error_in(lang: crate::profile::Language) -> &'static str {
+    lang.text(
         "已有其他 Muse 开启了完全放行，请先撤销后再开启",
         "Another Muse already has an active Full grant. Revoke it first.",
         "別の Muse で完全自動承認が有効です。先に取り消してください",
         "다른 Muse에 전체 허용이 이미 활성화되어 있습니다. 먼저 회수하세요",
+    )
+}
+
+pub(crate) fn full_single_token_error() -> String {
+    full_single_token_error_in(crate::profile::current_language()).to_owned()
+}
+
+pub(crate) fn full_other_token_active_error() -> String {
+    full_other_token_active_error_in(crate::profile::current_language()).to_owned()
+}
+
+pub(crate) fn is_full_single_token_error(msg: &str) -> bool {
+    ALL_LANGUAGES
+        .iter()
+        .any(|&lang| full_single_token_error_in(lang) == msg)
+}
+
+pub(crate) fn is_full_other_token_active_error(msg: &str) -> bool {
+    ALL_LANGUAGES
+        .iter()
+        .any(|&lang| full_other_token_active_error_in(lang) == msg)
+}
+
+#[cfg(test)]
+pub(crate) fn full_grant_error_variants_for_test() -> ([&'static str; 4], [&'static str; 4]) {
+    (
+        ALL_LANGUAGES.map(full_single_token_error_in),
+        ALL_LANGUAGES.map(full_other_token_active_error_in),
     )
 }
 

@@ -1370,7 +1370,7 @@ pub struct ConnectedMcpClient {
     #[serde(skip)]
     pub capability_eligible: bool,
     #[serde(skip)]
-    pub last_trusted_seen_at: Option<String>,
+    pub trusted_worker_seen_at: std::collections::BTreeMap<TargetWorker, String>,
     pub first_seen_at: String,
     pub last_seen_at: String,
     pub request_count: u64,

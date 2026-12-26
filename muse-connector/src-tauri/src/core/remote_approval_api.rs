@@ -1111,18 +1111,28 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
                 }),
             )
         }
-        Err(msg) if msg == super::exec_runtime::ERR_GRANT_CHANGED => {
-            json_response(StatusCode::CONFLICT, json!({"error": msg}))
+        Err(msg) => {
+            let (status, body) = timed_grant_error_response(msg);
+            json_response(status, body)
         }
-        Err(msg) if msg == super::exec_runtime::full_other_token_active_error() => json_response(
+    }
+}
+
+fn timed_grant_error_response(msg: String) -> (StatusCode, Value) {
+    if msg == super::exec_runtime::ERR_GRANT_CHANGED {
+        (StatusCode::CONFLICT, json!({"error": msg}))
+    } else if super::exec_runtime::is_full_other_token_active_error(&msg) {
+        (
             StatusCode::CONFLICT,
             json!({"error": "full_grant_conflict"}),
-        ),
-        Err(msg) if msg == super::exec_runtime::full_single_token_error() => json_response(
+        )
+    } else if super::exec_runtime::is_full_single_token_error(&msg) {
+        (
             StatusCode::BAD_REQUEST,
             json!({"error": "full_single_token_only"}),
-        ),
-        Err(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg})),
+        )
+    } else {
+        (StatusCode::BAD_REQUEST, json!({"error": msg}))
     }
 }
 
@@ -1683,5 +1693,21 @@ mod tests {
 
         drop(exec);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn c01_timed_grant_error_mapping_is_independent_of_active_language() {
+        let (single_msgs, conflict_msgs) =
+            super::super::exec_runtime::full_grant_error_variants_for_test();
+        for msg in single_msgs {
+            let (status, body) = timed_grant_error_response(msg.to_owned());
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{msg}");
+            assert_eq!(body["error"], "full_single_token_only", "{msg}");
+        }
+        for msg in conflict_msgs {
+            let (status, body) = timed_grant_error_response(msg.to_owned());
+            assert_eq!(status, StatusCode::CONFLICT, "{msg}");
+            assert_eq!(body["error"], "full_grant_conflict", "{msg}");
+        }
     }
 }

@@ -612,8 +612,8 @@ fn collect_active_mcp_workers(
             continue;
         };
         let is_fresh = client
-            .last_trusted_seen_at
-            .as_deref()
+            .trusted_worker_seen_at
+            .get(&target)
             .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
             .is_some_and(|dt| now_sec.saturating_sub(dt.timestamp()) <= ACTIVE_MCP_CLIENT_TTL_SECS);
         if is_fresh || active_task_targets.contains(&target) {
@@ -867,7 +867,9 @@ impl AgentTaskRuntime {
         let mut st = self.state.lock().unwrap();
         if let Some(entry) = st.mcp_clients.values_mut().find(|c| c.name == client_name) {
             entry.last_seen_at = ts.to_owned();
-            entry.last_trusted_seen_at = Some(ts.to_owned());
+            for seen in entry.trusted_worker_seen_at.values_mut() {
+                *seen = ts.to_owned();
+            }
         }
     }
 
@@ -897,16 +899,16 @@ impl AgentTaskRuntime {
         let cleaned_kind = worker_kind
             .map(|k| sanitize_single_line(k, 48))
             .filter(|k| !k.is_empty());
-        let name_is_trusted_target = name_capability_eligible
-            && cleaned_name
-                .as_deref()
-                .and_then(infer_mcp_client_target_worker)
-                .is_some();
-        let kind_is_trusted_target = cleaned_kind
+        let name_trusted_worker = name_capability_eligible
+            .then(|| {
+                cleaned_name
+                    .as_deref()
+                    .and_then(infer_mcp_client_target_worker)
+            })
+            .flatten();
+        let kind_trusted_worker = cleaned_kind
             .as_deref()
-            .and_then(infer_mcp_client_target_worker)
-            .is_some();
-        let trusted_activity = name_is_trusted_target || kind_is_trusted_target;
+            .and_then(infer_mcp_client_target_worker);
         let mut notify = false;
         {
             let mut st = self.state.lock().unwrap();
@@ -923,8 +925,11 @@ impl AgentTaskRuntime {
                         entry.capability_eligible = true;
                         notify = true;
                     }
-                    if trusted_activity {
-                        entry.last_trusted_seen_at = Some(now.clone());
+                    if let Some(tw) = name_trusted_worker {
+                        entry.trusted_worker_seen_at.insert(tw, now.clone());
+                    }
+                    if let Some(tw) = kind_trusted_worker {
+                        entry.trusted_worker_seen_at.insert(tw, now.clone());
                     }
                     if cleaned_version.is_some() && entry.version != cleaned_version {
                         entry.version = cleaned_version.clone();
@@ -947,6 +952,13 @@ impl AgentTaskRuntime {
                     {
                         st.mcp_clients.remove(&oldest_key);
                     }
+                    let mut trusted_worker_seen_at = std::collections::BTreeMap::new();
+                    if let Some(tw) = name_trusted_worker {
+                        trusted_worker_seen_at.insert(tw, now.clone());
+                    }
+                    if let Some(tw) = kind_trusted_worker {
+                        trusted_worker_seen_at.insert(tw, now.clone());
+                    }
                     st.mcp_clients.insert(
                         key.clone(),
                         ConnectedMcpClient {
@@ -955,7 +967,7 @@ impl AgentTaskRuntime {
                             version: cleaned_version,
                             worker_kind: cleaned_kind,
                             capability_eligible: name_capability_eligible,
-                            last_trusted_seen_at: trusted_activity.then(|| now.clone()),
+                            trusted_worker_seen_at,
                             first_seen_at: now.clone(),
                             last_seen_at: now.clone(),
                             request_count: 1,
@@ -14004,7 +14016,9 @@ mod tests {
             let mut st = rt.state.lock().unwrap();
             if let Some(entry) = st.mcp_clients.get_mut("windsurf-vscode") {
                 entry.last_seen_at = "2020-01-01T00:00:00Z".into();
-                entry.last_trusted_seen_at = Some("2020-01-01T00:00:00Z".into());
+                for seen in entry.trusted_worker_seen_at.values_mut() {
+                    *seen = "2020-01-01T00:00:00Z".into();
+                }
             }
         }
         assert!(
