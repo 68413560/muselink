@@ -345,6 +345,7 @@ export function formatEventDetail(
       const reasonMap: Record<string, string> = {
         git_unavailable: t("未检测到可用 Git 仓库"),
         evidence_incomplete: t("Git 证据采集不完整"),
+        preexisting_dirty_baseline: t("仓库存在原有未提交改动"),
         drift_warnings_present: t("存在代码漂移警告"),
         sensitive_paths_touched: t("触及敏感路径"),
         out_of_scope_paths_touched: t("改动超出约定范围"),
@@ -392,6 +393,7 @@ export function buildAgentPickupPrompt(
   const cwdHint = task.effective_cwd || task.source_cwd;
   const targetWorker = task.effective_target_worker ?? task.spec.target_worker ?? null;
   const targetWorkerLabel = targetWorker ? targetWorkerMeta(targetWorker).label : null;
+  const mustPlanFirst = Boolean(task.effective_require_plan_review ?? task.spec.require_plan_review);
   if (language === "en") {
     return [
       `Please claim and complete MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
@@ -400,6 +402,9 @@ export function buildAgentPickupPrompt(
         ? `- Assigned tool: ${targetWorkerLabel} (must be claimed by a matching ${targetWorkerLabel} client with \`worker_kind: "${targetWorker}"\`; if you are not ${targetWorkerLabel}, do not call muselink_claim_task—tell the user this prompt was pasted into the wrong Agent or ask them to reassign it in MuseLink)`
         : null,
       cwdHint ? `- Working directory: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review` is true. Call `muselink_submit_plan` and wait for approval before editing files."
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -408,7 +413,7 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and verify the actual working directory and existing changes before continuing."
             : "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt` and verify the actual working directory and existing changes before continuing."
-        : "- Call `muselink_claim_task` directly with this `task_id`, follow `require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
+        : "- Call `muselink_claim_task` directly with this `task_id`, follow `effective_require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -421,6 +426,9 @@ export function buildAgentPickupPrompt(
         ? `- 指定ツール: ${targetWorkerLabel}（一致する ${targetWorkerLabel} クライアント専用です。受領時は \`worker_kind: "${targetWorker}"\` を渡してください。あなたが ${targetWorkerLabel} でない場合は muselink_claim_task を呼ばず、貼り付け先が違うこと、または MuseLink で担当ツールを変更できることをユーザーへ伝えてください）`
         : null,
       cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review` が有効です。ファイル編集前に `muselink_submit_plan` を呼んで承認を待ってください。"
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -429,7 +437,7 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects`、および実際の作業ディレクトリと既存変更を確認してから続行してください。"
             : "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt` と実際の作業ディレクトリ・既存変更を確認してから続行してください。"
-        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
+        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`effective_require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
     ]
       .filter(Boolean)
       .join("\n");
@@ -442,6 +450,9 @@ export function buildAgentPickupPrompt(
         ? `- 지정 도구: ${targetWorkerLabel}(일치하는 ${targetWorkerLabel} 클라이언트 전용이며 수령 시 \`worker_kind: "${targetWorker}"\`를 전달하세요. 본인이 ${targetWorkerLabel}가 아니라면 muselink_claim_task를 호출하지 말고, 잘못된 Agent 창에 붙여넣었거나 MuseLink에서 도구를 변경해야 한다고 사용자에게 알려 주세요)`
         : null,
       cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review`가 활성화되어 있습니다. 파일 수정 전에 `muselink_submit_plan`을 호출해 승인을 기다리세요."
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -450,7 +461,7 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
             : "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
-        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
+        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `effective_require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -462,6 +473,9 @@ export function buildAgentPickupPrompt(
       ? `- 指定执行工具：${targetWorkerLabel}（仅限 ${targetWorkerLabel} 客户端认领，认领时 \`worker_kind\` 请传 \`"${targetWorker}"\`；如果你不是 ${targetWorkerLabel}，请不要调用 muselink_claim_task，直接提醒用户发错了窗口或到 MuseLink 改派执行工具）`
       : null,
     cwdHint ? `- 目标目录：${cwdHint}` : null,
+    mustPlanFirst
+      ? "- PLAN-FIRST：`effective_require_plan_review` 为 true；修改文件前请先调用 `muselink_submit_plan` 并等待确认通过。"
+      : null,
     isResume
       ? worktreePreserved
         ? hasNotes
@@ -470,7 +484,7 @@ export function buildAgentPickupPrompt(
         : hasNotes
           ? "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
           : "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
-      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
+      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `effective_require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
   ]
     .filter(Boolean)
     .join("\n");

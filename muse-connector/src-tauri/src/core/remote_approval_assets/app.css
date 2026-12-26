@@ -789,14 +789,14 @@ select,
 
 .exposure-callout-public {
   background: var(--danger-soft);
-  border-color: rgba(239, 68, 68, 0.4);
+  border-color: var(--danger-border);
   color: var(--danger-foreground);
 }
 
 .exposure-callout-tailnet {
-  background: rgba(245, 158, 11, 0.12);
-  border-color: rgba(245, 158, 11, 0.38);
-  color: var(--warn-foreground, #fcd34d);
+  background: var(--warn-soft);
+  border-color: var(--warn-pill-border);
+  color: var(--warn-text);
 }
 
 .exposure-callout-title {

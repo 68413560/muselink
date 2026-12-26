@@ -2272,9 +2272,20 @@ test("P2-01: remote approval console localizes collaboration task errors across 
     ["zh-CN", "task_being_deleted", "正在移除"],
     ["zh-CN", "task_approval_expired", "超时失效"],
     ["zh-CN", "agent_tasks_unavailable", "未开启本机 Agent 协作"],
+    ["zh-CN", "agent tasks are disabled", "未开启本机 Agent 协作"],
+    ["zh-CN", "task_or_space_archived", "已归档"],
+    ["zh-CN", "internal_error", "处理失败"],
+    ["zh-CN", "unexpected_test_code", "操作未完成"],
     ["en", "task_not_awaiting_approval", "no longer awaiting approval"],
+    ["en", "task_or_space_archived", "archived"],
+    ["en", "internal_error", "Could not complete"],
+    ["en", "unexpected_test_code", "Action could not be completed"],
     ["ja", "task_not_awaiting_approval", "確認待ちではありません"],
+    ["ja", "task_or_space_archived", "アーカイブ済み"],
+    ["ja", "unexpected_test_code", "操作を完了できませんでした"],
     ["ko", "task_not_awaiting_approval", "확인 대기 상태가 아닙니다"],
+    ["ko", "task_or_space_archived", "보관되어"],
+    ["ko", "unexpected_test_code", "작업을 완료하지 못했습니다"],
   ];
   for (const [locale, errorCode, expected] of cases) {
     const {page} = await setup(t, true, {
@@ -2320,14 +2331,27 @@ test("P2-01: remote approval console localizes collaboration task errors across 
 });
 
 test("Issue #74: remote Full tier allows 1-3 days with exposure callout and blocks >24h without PIN", async t => {
-  const {page} = await setup(t, true, { exposure: "public", has_pin: false });
+  const {page, update} = await setup(t, true, { exposure: "public", exposure_channel: "cloudflare_named", has_pin: false });
   await page.locator("#timed-switch").click();
-  await page.locator("#tm-tier-full").click();
-  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
-  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("公网 HTTPS"));
   await page.locator("#tm-custom-days-btn").click();
   const daysInput = page.locator("#tm-days-input");
+  await daysInput.fill("5");
+  await page.locator("#tm-tier-full").click();
+  // P2-08: switching Sandbox (5 days) -> Full preserves invalid "5" instead of silently clamping to "3".
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+  // P2-09: exposure_channel distinguishes Cloudflare Named Tunnel vs Tailscale Funnel vs Tailscale Serve.
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Cloudflare"));
+  await update({ exposure: "public", exposure_channel: "tailscale_funnel" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailscale Funnel"));
+  await update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailnet"));
   await daysInput.fill("4");
+  await page.locator("#tm-preset-900").click();
+  await page.locator("#tm-custom-days-btn").click();
+  assert.equal(await daysInput.inputValue(), "4");
   assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
   assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
   await daysInput.fill("3");
@@ -2343,16 +2367,108 @@ test("Issue #74: desktop Full tier allows 1-3 days with exposure callout and rej
     desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example" } },
   });
   await page.locator("#auto-exec-switch").click();
-  await page.getByRole("button", { name: "完全放行", exact: true }).click();
-  await page.locator('[data-slot="exposure-callout"]').waitFor({ state: "visible" });
-  assert.ok((await page.locator('[data-slot="exposure-callout"]').textContent()).includes("Cloudflare"));
   await page.getByRole("button", { name: "自定义天数", exact: true }).click();
   const daysInput = page.getByRole("spinbutton", { name: /天/ });
-  await daysInput.fill("4");
+  await daysInput.fill("5");
+  await page.getByRole("button", { name: "完全放行", exact: true }).click();
+  // P2-08: switching Sandbox (5 days) -> Full and re-clicking Custom Days preserves "5".
+  assert.equal(await daysInput.inputValue(), "5");
   assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await page.getByRole("button", { name: "自定义天数", exact: true }).click();
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await page.locator('[data-slot="exposure-callout"]').waitFor({ state: "visible" });
+  assert.ok((await page.locator('[data-slot="exposure-callout"]').textContent()).includes("Cloudflare"));
   await daysInput.fill("3");
   assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
   assert.ok((await page.locator("#long-duration-label").textContent()).includes("24 小时"));
+});
+
+test("Phase 3: batch accept dialog preselects only clean delivered tasks and prunes stale snapshots", async t => {
+  const mkReviewTask = (id, title, seq, latestResult) => ({
+    ...modelTask,
+    task_id: id,
+    space_id: "default",
+    status: "awaiting_review",
+    last_change_seq: seq,
+    spec: { ...modelTask.spec, title },
+    latest_result: latestResult,
+  });
+  const mkResult = (taskId, driftWarnings) => ({
+    task_id: taskId,
+    status: "awaiting_review",
+    revision: 1,
+    git_evidence: {
+      git_available: true,
+      workspace_mode: "inplace",
+      new_commits: [],
+      task_changed_files: ["src/app.ts"],
+      preexisting_dirty_files: [],
+      sensitive_paths_touched: [],
+      out_of_scope_paths_touched: [],
+      diff_stat: "1 file changed",
+      drift_warnings: driftWarnings,
+      evidence_complete: true,
+    },
+    handoff_files: [],
+    verification_runs: [],
+    checklist: [{ criterion: "ok", status: "passed", evidence: "" }],
+    failed_attempts: [],
+    unverified: [],
+    side_effects: [],
+    summary: "done",
+    summary_truncated: false,
+    submitted_at: "2026-12-26T00:00:00Z",
+  });
+
+  // 1. All-drift -> 0 preselected.
+  const drift1 = mkReviewTask("tsk_ba_d1", "Drift One", 10, mkResult("tsk_ba_d1", ["drift!"]));
+  const drift2 = mkReviewTask("tsk_ba_d2", "Drift Two", 11, mkResult("tsk_ba_d2", ["drift!"]));
+  const {page, update, calls} = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [drift1, drift2],
+  });
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  let dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 2. Drift + missing result -> 0 preselected, missing-result badge visible.
+  const missing = mkReviewTask("tsk_ba_m1", "No Result", 12, null);
+  await update({ taskRows: [drift1, missing] });
+  await page.evaluate(() => window.emitTasksChanged(2));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByText("缺少交付结果").waitFor();
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 3. Drift + clean -> only clean preselected; bumping last_change_seq prunes & shows notice.
+  const cleanResult = mkResult("tsk_ba_c1", []);
+  const clean = mkReviewTask("tsk_ba_c1", "Clean Task", 20, cleanResult);
+  await update({
+    taskRows: [drift1, clean],
+    batchAcceptOutcome: { accepted_ids: [], skipped: [{ task_id: "tsk_ba_c1", reason: "task_changed" }] },
+  });
+  await page.evaluate(() => window.emitTasksChanged(3));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 1);
+  // Bump clean task sequence while dialog is open -> auto-uncheck & show notice.
+  await update({ taskRows: [drift1, mkReviewTask("tsk_ba_c1", "Clean Task", 21, cleanResult)] });
+  await page.evaluate(() => window.emitTasksChanged(4));
+  await dialog.getByRole("status").waitFor();
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  // Re-check updated task and submit -> sends expected snapshot { items: [{ task_id, expected_space_id, expected_change_seq }], note: null }.
+  await dialog.locator('input[type="checkbox"]').nth(1).check();
+  await dialog.getByRole("button", { name: "验收已选（1）" }).click();
+  const batchCall = (await calls()).find((c) => c.command === "batch_accept_agent_tasks");
+  assert.deepEqual(batchCall.args, {
+    items: [{ task_id: "tsk_ba_c1", expected_space_id: "default", expected_change_seq: 21 }],
+    note: null,
+  });
 });
 
 test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {

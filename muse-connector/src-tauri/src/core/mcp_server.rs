@@ -328,19 +328,30 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
 
     let session_info = state.session_from_headers(&parts.headers);
     let ua_fallback = infer_client_from_user_agent(&parts.headers);
+    let strict_ua_eligible = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| crate::core::cli_runner::infer_mcp_client_target_worker(raw).is_some());
 
     // JSON-RPC notifications have no "id".
     if id.is_none() || method.starts_with("notifications/") {
         if let Some(ref sess) = session_info {
-            state.tasks.record_mcp_client_activity(
+            state.tasks.record_mcp_client_activity_with_eligibility(
                 Some(sess.name.as_str()),
                 sess.version.as_deref(),
                 None,
+                false,
+                true,
             );
         } else if let Some(ref ua) = ua_fallback {
-            state
-                .tasks
-                .record_mcp_client_activity(Some(ua.as_str()), None, None);
+            state.tasks.record_mcp_client_activity_with_eligibility(
+                Some(ua.as_str()),
+                None,
+                None,
+                false,
+                strict_ua_eligible,
+            );
         }
         return Response::builder()
             .status(StatusCode::ACCEPTED)
@@ -364,8 +375,9 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let client_name =
-                resolve_initialize_client_name(raw_name, raw_title).or_else(|| ua_fallback.clone());
+            let from_client_info = resolve_initialize_client_name(raw_name, raw_title);
+            let cap_eligible = from_client_info.is_some() || strict_ua_eligible;
+            let client_name = from_client_info.or_else(|| ua_fallback.clone());
             let client_version = params
                 .get("clientInfo")
                 .and_then(|c| c.get("version"))
@@ -373,10 +385,12 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            state.tasks.record_mcp_client_activity(
+            state.tasks.record_mcp_client_activity_with_eligibility(
                 client_name.as_deref(),
                 client_version.as_deref(),
                 None,
+                false,
+                cap_eligible,
             );
             let session_id = client_name
                 .as_ref()
@@ -411,8 +425,15 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .as_ref()
                 .map(|s| s.name.as_str())
                 .or(ua_fallback.as_deref());
+            let cap_eligible = session_info.is_some() || strict_ua_eligible;
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
-            state.tasks.record_mcp_client_activity(name, version, None);
+            state.tasks.record_mcp_client_activity_with_eligibility(
+                name,
+                version,
+                None,
+                false,
+                cap_eligible,
+            );
             json_resp(
                 StatusCode::OK,
                 json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} }),
@@ -423,8 +444,15 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .as_ref()
                 .map(|s| s.name.as_str())
                 .or(ua_fallback.as_deref());
+            let cap_eligible = session_info.is_some() || strict_ua_eligible;
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
-            state.tasks.record_mcp_client_activity(name, version, None);
+            state.tasks.record_mcp_client_activity_with_eligibility(
+                name,
+                version,
+                None,
+                false,
+                cap_eligible,
+            );
             json_resp(
                 StatusCode::OK,
                 json!({
@@ -453,10 +481,18 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .or_else(|| args.get("worker_name").and_then(Value::as_str))
                 .or(worker_kind)
                 .or(ua_fallback.as_deref());
+            let cap_eligible = session_info.is_some()
+                || args.get("worker_name").and_then(Value::as_str).is_some()
+                || worker_kind.is_some()
+                || strict_ua_eligible;
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
-            state
-                .tasks
-                .record_mcp_client_activity_ex(inferred_worker, version, worker_kind, true);
+            state.tasks.record_mcp_client_activity_with_eligibility(
+                inferred_worker,
+                version,
+                worker_kind,
+                true,
+                cap_eligible,
+            );
             let tasks = state.tasks.clone();
             let call_res = tauri::async_runtime::spawn_blocking(move || {
                 dispatch_tool(&tasks, &tool_name, args)
@@ -673,16 +709,16 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
             let task_id = req_str(&args, "task_id")?;
             let worker_id = req_str(&args, "worker_id")?;
             let summary = req_str(&args, "summary")?.to_owned();
-            let checklist: Vec<ChecklistItem> = args
-                .get("checklist")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let verification_runs: Vec<VerificationRun> = args
-                .get("verification_runs")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
+            let checklist: Vec<ChecklistItem> = match args.get("checklist") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid checklist: {e}"))?,
+            };
+            let verification_runs: Vec<VerificationRun> = match args.get("verification_runs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid verification_runs: {e}"))?,
+            };
             let failed_attempts: Vec<FailedAttempt> = match args.get("failed_attempts") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(v) => serde_json::from_value(v.clone())
@@ -914,7 +950,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "worker_kind": { "type": "string", "description": "Include untargeted tasks and tasks assigned to this worker kind (standard IDs: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline)" },
+                    "worker_kind": { "type": "string", "description": "Include untargeted tasks and tasks assigned to this worker kind (self-reported anti-misclaim filter, not an authentication credential; standard IDs: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline, workbuddy, codebuddy, dsh)" },
                     "space_id": { "type": "string", "description": "Optional task space ID filter" },
                     "status": { "type": "string", "description": "Optional status filter (e.g. queued, running, planning)" }
                 }
@@ -929,7 +965,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task_id": { "type": "string" },
                     "cli_run_id": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S", "description": "Optional non-blank local launch reference (string or null), only when supplied in a MuseLink pickup prompt." },
-                    "worker_kind": { "type": "string", "description": "Client kind (use standard ID when matching a targeted task: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline)" },
+                    "worker_kind": { "type": "string", "description": "Client kind (self-reported anti-misclaim filter, not an authentication credential; use standard ID when matching a targeted task: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline, workbuddy, codebuddy, dsh)" },
                     "worker_id": { "type": "string", "description": "Unique identifier for this worker session" },
                     "worker_name": { "type": "string", "description": "Human-readable client display name" },
                     "worker_session_id": { "type": "string" },
@@ -2033,6 +2069,222 @@ mod tests {
             json!("\\S")
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn phase3_mcp_strict_result_arrays_and_ua_capability_eligibility() {
+        use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::core::agent_tasks::model::{
+            AcceptanceMode, AgentTaskStatus, AgentTaskSubmitRequest, DEFAULT_SPACE_ID, SpacePolicy,
+            WorkspaceMode,
+        };
+        use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
+        use crate::core::cli_runner::TargetWorker;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+        use std::collections::BTreeMap;
+
+        let base =
+            std::env::temp_dir().join(format!("ml-mcp-p3-{}", crate::core::token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let proj = root_dir.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(SpacePolicy {
+                acceptance_mode: Some(AcceptanceMode::AutoWhenClean),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let principal = AgentPrincipal {
+            token_id: "tok_mcp_p3".to_owned(),
+            muse_name: Some("Muse".to_owned()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_p3__1234".to_owned(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let (_, view) = rt
+            .submit_task(
+                &principal,
+                serde_json::from_value::<AgentTaskSubmitRequest>(json!({
+                    "title": "strict checklist",
+                    "goal": "reject malformed checklist",
+                    "root": "work",
+                    "cwd": "repo",
+                    "acceptance_criteria": ["ok"],
+                    "out_of_scope": ["no"],
+                    "require_plan_review": false,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "mcp-p3-strict"
+                }))
+                .unwrap(),
+                "local",
+            )
+            .unwrap();
+        let claim = dispatch_tool(
+            &rt,
+            "muselink_claim_task",
+            json!({
+                "task_id": view.task_id,
+                "worker_kind": "codex",
+                "worker_id": "w-strict"
+            }),
+        );
+        assert!(claim.is_ok(), "{claim:?}");
+
+        // Mixed checklist (one valid failed + one missing criterion) MUST be rejected.
+        let mixed_err = dispatch_tool(
+            &rt,
+            "muselink_submit_result",
+            json!({
+                "task_id": view.task_id,
+                "worker_id": "w-strict",
+                "summary": "should fail validation",
+                "checklist": [
+                    { "criterion": "ok", "status": "failed" },
+                    { "status": "passed" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(mixed_err.contains("invalid checklist"), "{mixed_err}");
+
+        let enum_err = dispatch_tool(
+            &rt,
+            "muselink_submit_result",
+            json!({
+                "task_id": view.task_id,
+                "worker_id": "w-strict",
+                "summary": "bad status enum",
+                "checklist": [
+                    { "criterion": "ok", "status": "unknown_status" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(enum_err.contains("invalid checklist"), "{enum_err}");
+
+        let bad_verif = dispatch_tool(
+            &rt,
+            "muselink_submit_result",
+            json!({
+                "task_id": view.task_id,
+                "worker_id": "w-strict",
+                "summary": "bad verification runs",
+                "verification_runs": [
+                    { "command": "cargo test" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            bad_verif.contains("invalid verification_runs"),
+            "{bad_verif}"
+        );
+        assert_eq!(
+            rt.get_task_detail(&view.task_id).unwrap().status,
+            AgentTaskStatus::Running
+        );
+
+        // P2-04: Tool schemas list all 11 canonical IDs and self-reported disclaimer.
+        let defs = tool_definitions();
+        for tool_name in ["muselink_list_tasks", "muselink_claim_task"] {
+            let desc = defs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap()["inputSchema"]["properties"]["worker_kind"]["description"]
+                .as_str()
+                .unwrap();
+            for id in ["workbuddy", "codebuddy", "dsh"] {
+                assert!(desc.contains(id), "{tool_name} missing {id}: {desc}");
+            }
+            assert!(
+                desc.contains("self-reported"),
+                "{tool_name} missing trust note: {desc}"
+            );
+        }
+
+        // P2-03: Strict UA capability eligibility prevents false positives like `private-dsh-proxy/1.0`.
+        for bad_ua in [
+            "private-dsh-proxy/1.0",
+            "custom-workbuddy-fork/1.0",
+            "worddshword/1.0",
+        ] {
+            assert_eq!(
+                crate::core::cli_runner::infer_mcp_client_target_worker(bad_ua),
+                None,
+                "strict UA check must reject {bad_ua}"
+            );
+        }
+        assert_eq!(
+            crate::core::cli_runner::infer_mcp_client_target_worker("WorkBuddy/1.2.0"),
+            Some(TargetWorker::Workbuddy)
+        );
+        assert_eq!(
+            crate::core::cli_runner::infer_mcp_client_target_worker("deepseek-harness/0.5.0"),
+            Some(TargetWorker::Dsh)
+        );
+        rt.record_mcp_client_activity_with_eligibility(
+            Some("DeepSeek Harness"),
+            None,
+            None,
+            false,
+            false,
+        );
+        assert!(
+            !rt.connected_mcp_workers().contains(&TargetWorker::Dsh),
+            "loose UA match must not pollute connected_mcp_workers"
+        );
+        rt.record_mcp_client_activity_with_eligibility(
+            Some("WorkBuddy/1.2.0"),
+            Some("1.2.0"),
+            None,
+            false,
+            true,
+        );
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&TargetWorker::Workbuddy)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -56,6 +56,8 @@
       tmLongDaysConfirmLabel: "超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」",
       tmLongFullDaysConfirmLabel: "超过 24 小时的完全放行需二次确认：请输入天数数字「{0}」",
       tmExposurePublicTitle: "当前连接暴露面：公网 HTTPS",
+      tmExposureCloudflareTitle: "当前连接暴露面：Cloudflare 命名隧道（公网）",
+      tmExposureFunnelTitle: "当前连接暴露面：Tailscale Funnel（公网）",
       tmExposurePublicDesc: "完全放行将在公网可达通道下开放无沙箱远程命令执行。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。",
       tmExposureTailnetTitle: "当前连接暴露面：Tailnet 内网",
       tmExposureTailnetDesc: "当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备风险依然存在；授权仅存内存（重启或暂停即清空）。",
@@ -158,6 +160,13 @@
       errTaskBeingDeleted: "该协作任务正在移除，请稍后刷新。",
       errTaskApprovalExpired: "该协作任务确认已超时失效。",
       errAgentTasksUnavailable: "目标电脑未开启本机 Agent 协作功能。",
+      errTaskOrSpaceArchived: "该任务或所属空间已归档，无法继续确认。",
+      errTaskApprovalConflict: "任务状态已变化，请刷新后重试。",
+      errTaskBusy: "任务正忙，请稍后重试。",
+      errInternalError: "目标电脑处理失败，请在桌面端查看日志后重试。",
+      errInvalidRequest: "请求参数无效，请刷新页面后重试。",
+      errForbidden: "当前设备无权执行此操作。",
+      errGenericFallback: "操作未完成，请稍后重试。",
       errGeneric: "操作失败：",
       toastApproved: "已处理审批决定。",
       rmRevoked: "已收回 {0} 项授权",
@@ -292,6 +301,8 @@
       tmLongDaysConfirmLabel: "Sandbox auto-approve over 24h requires confirmation: type \"{0}\"",
       tmLongFullDaysConfirmLabel: "Full auto-approve over 24h requires confirmation: type \"{0}\"",
       tmExposurePublicTitle: "Current exposure: Public HTTPS",
+      tmExposureCloudflareTitle: "Current exposure: Cloudflare Named Tunnel (Public)",
+      tmExposureFunnelTitle: "Current exposure: Tailscale Funnel (Public)",
       tmExposurePublicDesc: "Full auto-approve enables unsandboxed remote command execution over a public endpoint. Grants remain memory-only (cleared on restart or pause); avoid leaving them unattended.",
       tmExposureTailnetTitle: "Current exposure: Tailnet Private",
       tmExposureTailnetDesc: "Reachable only within your Tailnet, though prompt-injection and peer-device risks still apply. Grants remain memory-only (cleared on restart or pause).",
@@ -394,6 +405,13 @@
       errTaskBeingDeleted: "This task is being removed. Refresh in a moment.",
       errTaskApprovalExpired: "This task approval request has expired.",
       errAgentTasksUnavailable: "Local Agent collaboration is turned off on the target PC.",
+      errTaskOrSpaceArchived: "This task or its space is archived and can no longer be confirmed.",
+      errTaskApprovalConflict: "The task state changed. Refresh and try again.",
+      errTaskBusy: "The task is busy. Try again shortly.",
+      errInternalError: "Could not complete this action on the target PC. Check desktop logs and retry.",
+      errInvalidRequest: "The request was invalid. Refresh the page and try again.",
+      errForbidden: "This device is not permitted to perform that action.",
+      errGenericFallback: "Action could not be completed. Please try again.",
       errGeneric: "Action failed: ",
       toastApproved: "Approval decision submitted.",
       rmRevoked: "Grants revoked: {0}",
@@ -528,6 +546,8 @@
       tmLongDaysConfirmLabel: "24 時間を超えるサンドボックス自動承認は追加確認が必要です：日数「{0}」を入力してください",
       tmLongFullDaysConfirmLabel: "24 時間を超える完全自動承認は追加確認が必要です：日数「{0}」を入力してください",
       tmExposurePublicTitle: "現在の公開範囲：パブリック HTTPS",
+      tmExposureCloudflareTitle: "現在の公開範囲：Cloudflare 名前付きトンネル（公開）",
+      tmExposureFunnelTitle: "現在の公開範囲：Tailscale Funnel（公開）",
       tmExposurePublicDesc: "完全自動承認は、公開エンドポイント経由でサンドボックス外のコマンド実行を許可します。許可はメモリのみ（再起動・一時停止で消去）です。",
       tmExposureTailnetTitle: "現在の公開範囲：Tailnet 内網",
       tmExposureTailnetDesc: "同一 Tailnet 内のみ到達可能ですが、プロンプトインジェクションや同一網端末のリスクは残ります。許可はメモリのみ（再起動・一時停止で消去）です。",
@@ -630,6 +650,13 @@
       errTaskBeingDeleted: "この連携タスクは削除処理中です。少し待って更新してください。",
       errTaskApprovalExpired: "この連携タスクの確認期限が切れました。",
       errAgentTasksUnavailable: "対象 PC でローカル Agent 連携が無効になっています。",
+      errTaskOrSpaceArchived: "このタスクまたはスペースはアーカイブ済みのため確認できません。",
+      errTaskApprovalConflict: "タスクの状態が変更されました。更新してから再試行してください。",
+      errTaskBusy: "タスクを処理中です。しばらくしてから再試行してください。",
+      errInternalError: "対象 PC で処理できませんでした。デスクトップのログを確認して再試行してください。",
+      errInvalidRequest: "リクエストが無効です。ページを更新して再試行してください。",
+      errForbidden: "この端末にはこの操作を行う権限がありません。",
+      errGenericFallback: "操作を完了できませんでした。しばらくしてから再試行してください。",
       errGeneric: "操作に失敗しました：",
       toastApproved: "承認結果を送信しました。",
       rmRevoked: "許可を {0} 件取り消しました",
@@ -764,6 +791,8 @@
       tmLongDaysConfirmLabel: "24시간 초과 샌드박스 자동 승인은 추가 확인이 필요합니다: 일수 숫자 \"{0}\" 입력",
       tmLongFullDaysConfirmLabel: "24시간 초과 전체 허용은 추가 확인이 필요합니다: 일수 숫자 \"{0}\" 입력",
       tmExposurePublicTitle: "현재 노출 범위: 공용 HTTPS",
+      tmExposureCloudflareTitle: "현재 노출 범위: Cloudflare 명명된 터널(공개)",
+      tmExposureFunnelTitle: "현재 노출 범위: Tailscale Funnel(공개)",
       tmExposurePublicDesc: "전체 허용은 공용 엔드포인트에서 샌드박스 없는 원격 명령 실행을 허용합니다. 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
       tmExposureTailnetTitle: "현재 노출 범위: Tailnet 사설망",
       tmExposureTailnetDesc: "같은 Tailnet 내 기기에서만 접근 가능하지만 프롬프트 인젝션 및 동일 망 위험은 여전히 존재합니다. 권한은 메모리에만 유지됩니다.",
@@ -866,6 +895,13 @@
       errTaskBeingDeleted: "해당 협업 작업을 삭제하는 중입니다. 잠시 후 새로고침하세요.",
       errTaskApprovalExpired: "해당 협업 작업의 확인 요청이 만료되었습니다.",
       errAgentTasksUnavailable: "대상 PC에서 로컬 Agent 협업 기능이 꺼져 있습니다.",
+      errTaskOrSpaceArchived: "이 작업 또는 스페이스가 보관되어 확인할 수 없습니다.",
+      errTaskApprovalConflict: "작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요.",
+      errTaskBusy: "작업이 처리 중입니다. 잠시 후 다시 시도하세요.",
+      errInternalError: "대상 PC에서 처리하지 못했습니다. 데스크톱 로그를 확인한 뒤 다시 시도하세요.",
+      errInvalidRequest: "요청이 올바르지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요.",
+      errForbidden: "이 기기에는 해당 작업을 수행할 권한이 없습니다.",
+      errGenericFallback: "작업을 완료하지 못했습니다. 잠시 후 다시 시도하세요.",
       errGeneric: "작업 실패: ",
       toastApproved: "승인 결정을 전송했습니다.",
       rmRevoked: "권한 {0}개 회수",
@@ -1259,9 +1295,23 @@
       case "task approval expired":
         return d.errTaskApprovalExpired;
       case "agent_tasks_unavailable":
+      case "agent tasks are disabled":
         return d.errAgentTasksUnavailable;
+      case "task_or_space_archived":
+      case "task or space is archived":
+        return d.errTaskOrSpaceArchived;
+      case "task_approval_conflict":
+        return d.errTaskApprovalConflict;
+      case "task_busy":
+        return d.errTaskBusy;
+      case "internal_error":
+        return d.errInternalError;
+      case "invalid_request":
+        return d.errInvalidRequest;
+      case "forbidden":
+        return d.errForbidden;
       default:
-        return `${d.errGeneric}${code || "unknown"}`;
+        return d.errGenericFallback;
     }
   }
 
@@ -3003,12 +3053,19 @@
     const selectedIds = getSelectedGrantTokenIds();
     if (isFull && selectedIds.length > 1) selectedIds.length = 0;
     modalSelectedTokens = new Set(selectedIds);
+    const exposureChannel = (appState && appState.exposure_channel)
+      || ((appState && appState.exposure) === "tailnet"
+        ? "tailscale_serve"
+        : (appState && appState.exposure) === "local"
+          ? "local"
+          : "public");
     const intent = JSON.stringify([
       expectedGrants(selectedIds),
       modalTier,
       modalPreset,
       $("tm-hours-input").value,
       $("tm-days-input").value,
+      exposureChannel,
     ]);
     if (modalIntent !== intent) {
       modalIntent = intent;
@@ -3081,17 +3138,26 @@
     const exposureCallout = $("tm-exposure-callout");
     exposureCallout.classList.toggle("hidden", !isFull);
     if (isFull) {
-      const exposure = (appState && appState.exposure) || "public";
-      const isPublic = exposure === "public";
+      const channel = (appState && appState.exposure_channel)
+        || ((appState && appState.exposure) === "tailnet"
+          ? "tailscale_serve"
+          : (appState && appState.exposure) === "local"
+            ? "local"
+            : "public");
+      const isPublic = channel === "public" || channel === "cloudflare_named" || channel === "tailscale_funnel";
       exposureCallout.className = `exposure-callout ${isPublic ? "exposure-callout-public" : "exposure-callout-tailnet"}`;
-      $("tm-exposure-title").textContent = exposure === "public"
-        ? d.tmExposurePublicTitle
-        : exposure === "tailnet"
-          ? d.tmExposureTailnetTitle
-          : d.tmExposureLocalTitle;
-      $("tm-exposure-desc").textContent = exposure === "public"
+      $("tm-exposure-title").textContent = channel === "cloudflare_named"
+        ? d.tmExposureCloudflareTitle
+        : channel === "tailscale_funnel"
+          ? d.tmExposureFunnelTitle
+          : isPublic
+            ? d.tmExposurePublicTitle
+            : channel === "tailscale_serve"
+              ? d.tmExposureTailnetTitle
+              : d.tmExposureLocalTitle;
+      $("tm-exposure-desc").textContent = isPublic
         ? d.tmExposurePublicDesc
-        : exposure === "tailnet"
+        : channel === "tailscale_serve"
           ? d.tmExposureTailnetDesc
           : d.tmExposureLocalDesc;
     }
@@ -3583,9 +3649,6 @@
     const btn = e.target.closest("[data-tier]");
     if (!btn || btn.dataset.tier === modalTier) return;
     modalTier = btn.dataset.tier;
-    if (modalTier === "full" && modalPreset === "custom_days" && Number($("tm-days-input").value) > 3) {
-      $("tm-days-input").value = "3";
-    }
     updateModalCopy();
   });
 
@@ -3593,9 +3656,6 @@
     const btn = e.target.closest("[data-sec]");
     if (!btn || btn.dataset.sec === modalPreset) return;
     modalPreset = btn.dataset.sec;
-    if (modalTier === "full" && modalPreset === "custom_days" && Number($("tm-days-input").value) > 3) {
-      $("tm-days-input").value = "3";
-    }
     updateModalCopy();
   });
 

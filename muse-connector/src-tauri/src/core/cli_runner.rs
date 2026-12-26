@@ -1365,6 +1365,7 @@ struct ResolvedCliTarget {
 }
 
 struct ActiveRun {
+    run_id: String,
     cancel_tx: Option<oneshot::Sender<()>>,
     cancelled: bool,
 }
@@ -1519,6 +1520,7 @@ impl CliRunner {
         self.inner.lock().unwrap().active.insert(
             id.into(),
             ActiveRun {
+                run_id: run.run_id.clone(),
                 cancel_tx: None,
                 cancelled: false,
             },
@@ -2155,6 +2157,7 @@ impl CliRunner {
             guard.active.insert(
                 task_id.clone(),
                 ActiveRun {
+                    run_id: String::new(),
                     cancel_tx: Some(cancel_tx),
                     cancelled: false,
                 },
@@ -2205,6 +2208,12 @@ impl CliRunner {
         }
 
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
+        {
+            let mut guard = inner.lock().unwrap();
+            if let Some(active) = guard.active.get_mut(&task_id) {
+                active.run_id = execution.run_id.clone();
+            }
+        }
         if let Err(err) = record_local_execution(
             &ledger,
             &inner,
@@ -2642,21 +2651,45 @@ async fn terminate_child_tree(
 
 // The normal finish path owns the slot again as soon as the await returns.
 // Dropping the future (or a panicking callback) must not strand capacity.
-struct VerificationSlot<'a> {
-    inner: &'a Mutex<RunnerInner>,
+struct RunSlotGuard<'a> {
+    inner: &'a Arc<Mutex<RunnerInner>>,
+    on_change: &'a Arc<dyn Fn() + Send + Sync>,
+    on_finished: &'a RunnerCallbackSlot,
     task_id: &'a str,
+    run_id: &'a str,
     armed: bool,
 }
 
-impl Drop for VerificationSlot<'_> {
+impl Drop for RunSlotGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        let removed = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active.remove(self.task_id);
-            guard.pending_slot_wakeup = false;
-            if let Some(view) = guard.runs.get_mut(self.task_id) {
-                view.state = "stopped";
-                view.finished_at = Some(now_iso());
+            if guard.active.get(self.task_id).map(|r| r.run_id.as_str()) == Some(self.run_id) {
+                guard.active.remove(self.task_id);
+                guard.pending_slot_wakeup = false;
+                if let Some(view) = guard.runs.get_mut(self.task_id)
+                    && matches!(view.state, "starting" | "running" | "verifying")
+                {
+                    view.state = "stopped";
+                    view.finished_at = Some(now_iso());
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            (self.on_change)();
+            let cb = self
+                .on_finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = cb {
+                cb();
             }
         }
     }
@@ -2667,6 +2700,7 @@ async fn verify_zero_exit(
     inner: &Mutex<RunnerInner>,
     on_change: &Arc<dyn Fn() + Send + Sync>,
     task_id: &str,
+    run_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> &'static str {
     use super::agent_tasks::runtime::ZeroExitDeliveryState;
@@ -2676,16 +2710,11 @@ async fn verify_zero_exit(
     };
     // Subscribe before reading to cover submissions racing process exit.
     let mut changes = runtime.subscribe();
-    match runtime.zero_exit_delivery_state(task_id) {
+    match runtime.zero_exit_delivery_state(task_id, run_id) {
         ZeroExitDeliveryState::Delivered => return "completed",
         ZeroExitDeliveryState::NotDelivered => return "exited",
         ZeroExitDeliveryState::ClaimedWaiting => {}
     }
-    let mut slot = VerificationSlot {
-        inner,
-        task_id,
-        armed: true,
-    };
     #[cfg(not(test))]
     let timeout = VERIFYING_HANDSHAKE_TIMEOUT;
     #[cfg(test)]
@@ -2698,18 +2727,18 @@ async fn verify_zero_exit(
         }
     }
     on_change();
-    let outcome = loop {
+    loop {
         tokio::select! {
             biased;
             _ = &mut *cancel_rx => break "stopped",
             _ = tokio::time::sleep_until(deadline) => {
-                break match runtime.zero_exit_delivery_state(task_id) {
+                break match runtime.zero_exit_delivery_state(task_id, run_id) {
                     ZeroExitDeliveryState::Delivered => "completed",
                     ZeroExitDeliveryState::ClaimedWaiting | ZeroExitDeliveryState::NotDelivered => "exited",
                 };
             }
             changed = changes.changed() => {
-                match runtime.zero_exit_delivery_state(task_id) {
+                match runtime.zero_exit_delivery_state(task_id, run_id) {
                     ZeroExitDeliveryState::Delivered => break "completed",
                     ZeroExitDeliveryState::NotDelivered => break "exited",
                     ZeroExitDeliveryState::ClaimedWaiting => {
@@ -2720,9 +2749,7 @@ async fn verify_zero_exit(
                 }
             }
         }
-    };
-    slot.armed = false;
-    outcome
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2748,6 +2775,15 @@ async fn run_managed_cli(
     mut cancel_rx: oneshot::Receiver<()>,
     #[cfg(test)] before_spawn: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let run_id = execution.run_id.clone();
+    let mut slot_guard = RunSlotGuard {
+        inner: &inner,
+        on_change: &on_change,
+        on_finished: &on_finished,
+        task_id: &task_id,
+        run_id: &run_id,
+        armed: true,
+    };
     let early_cancelled = {
         let guard = inner.lock().unwrap();
         guard.active.get(&task_id).is_none_or(|run| run.cancelled) || cancel_rx.try_recv().is_ok()
@@ -2765,6 +2801,7 @@ async fn run_managed_cli(
             None,
             Some("stopped by user".to_owned()),
         );
+        slot_guard.armed = false;
         return;
     }
     if let Some((expected_path, expected_fp)) = expected_desktop_target
@@ -2782,6 +2819,7 @@ async fn run_managed_cli(
             None,
             Some(desktop_verify_failed_msg()),
         );
+        slot_guard.armed = false;
         return;
     }
     let started_instant = Instant::now();
@@ -3080,19 +3118,26 @@ async fn run_managed_cli(
             } else {
                 output_tail.as_deref()
             };
-            let was_claimed_waiting = ledger
-                .upgrade()
-                .is_some_and(|rt| rt.is_task_claimed_without_submission(&task_id));
+            let was_claimed_waiting = ledger.upgrade().is_some_and(|rt| {
+                rt.is_task_claimed_without_submission_for_run(&task_id, &execution.run_id)
+            });
             // Give a claimed task its bounded verifying handshake before running
             // stalled soft-deny diagnostics so in-flight MCP submissions are not
             // misclassified as failures. Unclaimed tasks still diagnose immediately.
-            let state =
-                verify_zero_exit(&ledger, &inner, &on_change, &task_id, &mut cancel_rx).await;
+            let state = verify_zero_exit(
+                &ledger,
+                &inner,
+                &on_change,
+                &task_id,
+                &execution.run_id,
+                &mut cancel_rx,
+            )
+            .await;
             let should_diagnose = state == "exited"
                 && (!was_claimed_waiting
-                    || ledger
-                        .upgrade()
-                        .is_some_and(|rt| rt.is_task_claimed_without_submission(&task_id)));
+                    || ledger.upgrade().is_some_and(|rt| {
+                        rt.is_task_claimed_without_submission_for_run(&task_id, &execution.run_id)
+                    }));
             let unclaimed_error = if should_diagnose {
                 verifier.and_then(|cb| cb(&task_id, tool, check_tail))
             } else {
@@ -3165,6 +3210,7 @@ async fn run_managed_cli(
             );
         }
     }
+    slot_guard.armed = false;
 }
 
 fn record_local_execution(

@@ -207,6 +207,15 @@ window.renderQA = (patch) => {
       if (command === "clear_logs") {
         return { ok: true, data: { removed: state.clearRemoved ?? 2 } };
       }
+      if (command === "batch_accept_agent_tasks") {
+        return {
+          ok: true,
+          data: state.batchAcceptOutcome ?? {
+            accepted_ids: args.items.map((item) => item.task_id),
+            skipped: [],
+          },
+        };
+      }
       if (command === "decide_agent_task_approval") {
         return {
           ok: true,

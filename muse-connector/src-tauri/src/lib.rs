@@ -601,13 +601,13 @@ async fn set_task_space_policy(
 
 #[tauri::command]
 async fn batch_accept_agent_tasks(
-    task_ids: Vec<String>,
+    items: Vec<core::agent_tasks::BatchAcceptItem>,
     note: Option<String>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::BatchAcceptOutcome, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.batch_accept_agent_tasks(&task_ids, note.as_deref())
+        controller.batch_accept_agent_tasks(&items, note.as_deref())
     })
     .await
     .map_err(|_| "failed to accept tasks".to_owned())?
@@ -632,11 +632,19 @@ async fn update_task_space(
     space_id: String,
     name: Option<String>,
     description: Option<String>,
+    policy: Option<core::agent_tasks::SpacePolicy>,
+    update_policy: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskSpace, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.update_task_space(&space_id, name.as_deref(), description.as_deref())
+        controller.update_task_space(
+            &space_id,
+            name.as_deref(),
+            description.as_deref(),
+            policy,
+            update_policy.unwrap_or(false),
+        )
     })
     .await
     .map_err(|_| "failed to update task space".to_owned())?

@@ -3395,6 +3395,7 @@ impl ServiceController {
         title: &str,
         cwd: &str,
         is_resume: bool,
+        effective_require_plan_review: bool,
     ) -> String {
         let mut lines = vec![
             format!(
@@ -3402,6 +3403,11 @@ impl ServiceController {
             ),
             format!("- Working directory: {cwd}"),
         ];
+        if effective_require_plan_review {
+            lines.push(
+                "- PLAN-FIRST: effective_require_plan_review is true; call `muselink_submit_plan` and wait for approval before editing files.".into(),
+            );
+        }
         if tool == LocalCliTool::Antigravity {
             lines.push(
                 "- This is a non-interactive agy run. Your first tool call must be muselink_claim_task. Prefer built-in directory listing, file reading, and file editing tools over shell commands so headless permission prompts do not interrupt routine work.".into(),
@@ -3412,7 +3418,7 @@ impl ServiceController {
                 );
             }
             lines.push(
-                "- Respect require_plan_review and out_of_scope. Run verification commands only if allowed in your agy permissions; if a required command is blocked by headless policy, use muselink_ask_clarification or record any skipped checks in unverified when calling muselink_submit_result.".into(),
+                "- Respect effective_require_plan_review and out_of_scope. Run verification commands only if allowed in your agy permissions; if a required command is blocked by headless policy, use muselink_ask_clarification or record any skipped checks in unverified when calling muselink_submit_result.".into(),
             );
         } else if is_resume {
             lines.push(
@@ -3421,7 +3427,7 @@ impl ServiceController {
             );
         } else {
             lines.push(
-                "- Call `muselink_claim_task` directly with this `task_id`, respect `require_plan_review` and `out_of_scope` boundaries, and finish via `muselink_submit_result`."
+                "- Call `muselink_claim_task` directly with this `task_id`, respect `effective_require_plan_review` and `out_of_scope` boundaries, and finish via `muselink_submit_result`."
                     .into(),
             );
         }
@@ -3458,6 +3464,7 @@ impl ServiceController {
             &task.spec.title,
             &cwd_display,
             task.previous_attempt.is_some(),
+            task.effective_require_plan_review,
         );
         let run_timeout = Duration::from_secs(task.spec.timeout_sec.clamp(60, 7200));
         let view = self.cli_runner.start_selected(
@@ -3705,6 +3712,7 @@ impl ServiceController {
             &candidate.title,
             &cwd_display,
             candidate.is_resume,
+            candidate.effective_require_plan_review,
         );
         let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
         let desktop_snap = self.desktop_state();
@@ -4148,12 +4156,12 @@ impl ServiceController {
 
     pub fn batch_accept_agent_tasks(
         &self,
-        task_ids: &[String],
+        items: &[crate::core::agent_tasks::BatchAcceptItem],
         note: Option<&str>,
     ) -> Result<BatchAcceptOutcome, String> {
         let outcome = self
             .agent_tasks
-            .batch_accept_tasks(task_ids, "desktop:local", note)
+            .batch_accept_tasks(items, "desktop:local", note)
             .map_err(|e| e.to_string())?;
         if !outcome.accepted_ids.is_empty() {
             self.status.send_modify(|_| {});
@@ -4180,10 +4188,12 @@ impl ServiceController {
         space_id: &str,
         name: Option<&str>,
         description: Option<&str>,
+        policy: Option<SpacePolicy>,
+        update_policy: bool,
     ) -> Result<TaskSpace, String> {
         let space = self
             .agent_tasks
-            .update_space(space_id, name, description)
+            .update_space_with_policy(space_id, name, description, policy, update_policy)
             .map_err(|e| e.message().to_owned())?;
         self.status.send_modify(|_| {});
         Ok(space)
@@ -4643,6 +4653,15 @@ impl ServiceController {
         match provider {
             ProviderKind::TailscaleServe => "tailnet",
             ProviderKind::Tailscale | ProviderKind::CloudflareNamed => "public",
+        }
+    }
+
+    pub(crate) fn exposure_channel(&self) -> &'static str {
+        let provider = self.desktop.read().unwrap().provider.kind.clone();
+        match provider {
+            ProviderKind::TailscaleServe => "tailscale_serve",
+            ProviderKind::Tailscale => "tailscale_funnel",
+            ProviderKind::CloudflareNamed => "cloudflare_named",
         }
     }
 
@@ -5546,7 +5565,7 @@ mod tests {
         for resume in [false, true] {
             let prompt = |tool| {
                 ServiceController::build_cli_pickup_prompt_parts(
-                    tool, "test-id", "sample", "test-dir", resume,
+                    tool, "test-id", "sample", "test-dir", resume, false,
                 )
             };
             let agy = prompt(LocalCliTool::Antigravity);
@@ -13024,8 +13043,9 @@ mod tests {
         p2_wait(&ctrl, || ctrl.agent_tasks.executions(&id).len() == 2).await;
         assert_eq!(ctrl.agent_tasks.executions(&id)[1].tool, Claude);
         for tool in [Codex, Antigravity] {
-            let prompt =
-                ServiceController::build_cli_pickup_prompt_parts(tool, &id, "test", "work", true);
+            let prompt = ServiceController::build_cli_pickup_prompt_parts(
+                tool, &id, "test", "work", true, false,
+            );
             assert!(prompt.contains("previous_attempt") && prompt.contains("existing git changes"));
         }
         p2_finish(&ctrl).await;
@@ -13336,6 +13356,185 @@ mod tests {
             assert_eq!(finished.state, expected, "{scenario}: {finished:?}");
             assert_eq!(ctrl.agent_tasks.executions(&id)[0].outcome, expected);
         }
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p3_agy_stderr_soft_deny_and_run_scoped_handshake() {
+        use crate::core::agent_tasks::{PlanSubmitInput, ResultSubmitInput, WorkerIdentity};
+        let (ctrl, p) = p2_controller().await;
+        let runner = &ctrl.cli_runner;
+        let tool = LocalCliTool::Antigravity;
+        let cwd = ctrl.profile.home.join("files/work");
+        let script = ctrl.profile.home.join(if cfg!(windows) {
+            "agy-soft-deny.cmd"
+        } else {
+            "agy-soft-deny.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(
+            &script,
+            "@echo off\r\necho headless mode cannot prompt for mcp(muselink/submit_result) so it was auto-denied 1>&2\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &script,
+                "#!/bin/sh\necho \"headless mode cannot prompt for mcp(muselink/submit_result) so it was auto-denied\" >&2\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runner.set_custom_paths([(tool, script.display().to_string())].into());
+        runner.set_verifying_timeout_for_test(Duration::from_millis(300));
+        let worker_for = |id: &str| WorkerIdentity {
+            worker_kind: "antigravity".into(),
+            worker_id: id.into(),
+            worker_name: None,
+            worker_session_id: None,
+            external_ref: None,
+            identity_verified: false,
+            identity_source: "self_reported".into(),
+        };
+
+        // 1. Unsubmitted Antigravity stderr soft-deny MUST fail on timeout with slot freed.
+        let id_fail = p2_queue(&ctrl, &p, None, false);
+        let tasks = ctrl.agent_tasks.clone();
+        let claim_fail = id_fail.clone();
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let run_id = tasks.executions(&claim_fail)[0].run_id.clone();
+            tasks
+                .claim_with_run(&claim_fail, worker_for("agy-fail"), None, Some(&run_id))
+                .unwrap();
+        }));
+        let res = runner.reserve_manual(&id_fail, tool, 0).unwrap();
+        runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res,
+                || Ok(()),
+                cwd.clone(),
+                "agy-fail".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+        let failed_view = runner
+            .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+            .runs
+            .into_iter()
+            .find(|v| v.task_id == id_fail)
+            .unwrap();
+        assert_eq!(failed_view.state, "failed", "{failed_view:?}");
+        assert!(failed_view.error.is_some());
+
+        // 2. Plan submitted & approved immediately back to Running BEFORE verifying reads -> still completed!
+        let id_plan = p2_queue(&ctrl, &p, None, true);
+        let tasks = ctrl.agent_tasks.clone();
+        let claim_plan = id_plan.clone();
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let run_id = tasks.executions(&claim_plan)[0].run_id.clone();
+            tasks
+                .claim_with_run(&claim_plan, worker_for("agy-plan"), None, Some(&run_id))
+                .unwrap();
+            tasks
+                .submit_plan(
+                    &claim_plan,
+                    "agy-plan",
+                    PlanSubmitInput {
+                        summary: "plan ok".into(),
+                        files_to_touch: vec!["a.txt".into()],
+                        risks: vec![],
+                    },
+                )
+                .unwrap();
+            tasks
+                .reply_task(
+                    None,
+                    "desktop:local",
+                    &claim_plan,
+                    serde_json::from_value(serde_json::json!({
+                        "action": "approve_plan",
+                        "message": "go"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }));
+        let res = runner.reserve_manual(&id_plan, tool, 0).unwrap();
+        runner
+            .start_selected(
+                Default::default(),
+                Arc::downgrade(&ctrl.agent_tasks),
+                res,
+                || Ok(()),
+                cwd.clone(),
+                "agy-plan".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+        let plan_view = runner
+            .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+            .runs
+            .into_iter()
+            .find(|v| v.task_id == id_plan)
+            .unwrap();
+        assert_eq!(plan_view.state, "completed", "{plan_view:?}");
+
+        // 3. Cross-round credit theft prevention: run1 exits without submitting; run2 submits; run1 state MUST stay NotDelivered.
+        let id_x = p2_queue(&ctrl, &p, None, false);
+        let run1 = crate::core::cli_model::Execution::new(tool, Default::default(), &cwd, &[], &[]);
+        let run1_id = run1.run_id.clone();
+        ctrl.agent_tasks
+            .record_execution(&id_x, run1, None)
+            .unwrap();
+        ctrl.agent_tasks
+            .claim_with_run(&id_x, worker_for("w1"), None, Some(&run1_id))
+            .unwrap();
+        ctrl.agent_tasks
+            .reply_task(
+                None,
+                "desktop:local",
+                &id_x,
+                serde_json::from_value(serde_json::json!({
+                    "action": "requeue",
+                    "message": "next worker"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let run2 = crate::core::cli_model::Execution::new(tool, Default::default(), &cwd, &[], &[]);
+        let run2_id = run2.run_id.clone();
+        ctrl.agent_tasks
+            .record_execution(&id_x, run2, None)
+            .unwrap();
+        ctrl.agent_tasks
+            .claim_with_run(&id_x, worker_for("w2"), None, Some(&run2_id))
+            .unwrap();
+        ctrl.agent_tasks
+            .submit_result(
+                &id_x,
+                "w2",
+                ResultSubmitInput {
+                    summary: "done by w2".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run1_id),
+            crate::core::agent_tasks::runtime::ZeroExitDeliveryState::NotDelivered
+        );
+        assert_eq!(
+            ctrl.agent_tasks.zero_exit_delivery_state(&id_x, &run2_id),
+            crate::core::agent_tasks::runtime::ZeroExitDeliveryState::Delivered
+        );
         p2_finish(&ctrl).await;
     }
 

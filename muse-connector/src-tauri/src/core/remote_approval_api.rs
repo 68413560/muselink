@@ -299,7 +299,18 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
 
     // Order state captures per ApiState instance (never a global static Mutex)
     // so equal-seq refreshes (expiry, device name, token updates) are monotonic.
-    let (revision, seq, remote_snap, host_name, language, exposure, exec_enabled, views, tokens) = {
+    let (
+        revision,
+        seq,
+        remote_snap,
+        host_name,
+        language,
+        exposure,
+        exposure_channel,
+        exec_enabled,
+        views,
+        tokens,
+    ) = {
         let mut rev_guard = state
             .remote_state_revision()
             .lock()
@@ -310,20 +321,23 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         let seq = state.exec().map_or(0, |exec| exec.event_sequence());
         let remote = state.remote_approval();
         let remote_snap = remote.map(|r| r.snapshot());
-        let (host_name, language, exposure, exec_enabled) = match state.controller() {
-            Some(ctrl) => (
-                ctrl.remote_host_name(),
-                ctrl.language_code().to_owned(),
-                ctrl.exposure_mode().to_owned(),
-                ctrl.exec_enabled(),
-            ),
-            None => (
-                "MuseLink".to_owned(),
-                "zh-CN".to_owned(),
-                "local".to_owned(),
-                state.exec().is_some_and(|e| e.is_enabled()),
-            ),
-        };
+        let (host_name, language, exposure, exposure_channel, exec_enabled) =
+            match state.controller() {
+                Some(ctrl) => (
+                    ctrl.remote_host_name(),
+                    ctrl.language_code().to_owned(),
+                    ctrl.exposure_mode().to_owned(),
+                    ctrl.exposure_channel().to_owned(),
+                    ctrl.exec_enabled(),
+                ),
+                None => (
+                    "MuseLink".to_owned(),
+                    "zh-CN".to_owned(),
+                    "local".to_owned(),
+                    "tailscale_serve".to_owned(),
+                    state.exec().is_some_and(|e| e.is_enabled()),
+                ),
+            };
         let views = state.exec().map(|e| e.views()).unwrap_or_else(|| {
             let mut empty = super::exec_runtime::ExecViews::default();
             empty.server_now_ms = chrono::Utc::now().timestamp_millis();
@@ -363,6 +377,7 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
             host_name,
             language,
             exposure,
+            exposure_channel,
             exec_enabled,
             views,
             tokens,
@@ -384,6 +399,7 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "host_name": host_name,
         "language": language,
         "exposure": exposure,
+        "exposure_channel": exposure_channel,
         "exec_enabled": exec_enabled,
         "mode": remote_snap.as_ref().map(|s| s.mode),
         "has_pin": remote_snap.as_ref().is_some_and(|s| s.has_pin),
@@ -836,7 +852,7 @@ async fn api_decide_approval(
     )
 }
 
-fn task_approval_error(err: &TaskError) -> (StatusCode, &str) {
+fn task_approval_error(err: &TaskError) -> (StatusCode, &'static str) {
     match err {
         TaskError::NotFound => (StatusCode::NOT_FOUND, "task_not_found"),
         TaskError::Disabled => (StatusCode::NOT_FOUND, "agent_tasks_unavailable"),
@@ -848,11 +864,18 @@ fn task_approval_error(err: &TaskError) -> (StatusCode, &str) {
                 "task_being_deleted"
             } else if msg.contains("expired") {
                 "task_approval_expired"
+            } else if msg.contains("disabled") {
+                "agent_tasks_unavailable"
+            } else if msg.contains("archived") {
+                "task_or_space_archived"
             } else {
-                err.message()
+                "task_approval_conflict"
             },
         ),
-        _ => (StatusCode::BAD_REQUEST, err.message()),
+        TaskError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        TaskError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+        TaskError::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "task_busy"),
+        TaskError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
 
@@ -1305,9 +1328,9 @@ mod tests {
             (
                 TaskError::Conflict("other conflict".into()),
                 409,
-                "other conflict",
+                "task_approval_conflict",
             ),
-            (TaskError::Invalid("invalid".into()), 400, "invalid"),
+            (TaskError::Invalid("invalid".into()), 400, "invalid_request"),
         ] {
             assert_eq!(
                 task_approval_error(&err),
@@ -1409,5 +1432,51 @@ mod tests {
             ("host", "[::1]:18790"),
             ("x-forwarded-proto", "https, http"),
         ])));
+    }
+
+    #[test]
+    fn task_approval_error_never_leaks_internal_paths_or_raw_messages() {
+        let internal = TaskError::Internal(r"failed to write C:\Users\secret\tasks.json".into());
+        let (status, code) = task_approval_error(&internal);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code, "internal_error");
+        assert!(!code.contains("secret"));
+
+        for (err, expected_status, expected_code) in [
+            (
+                TaskError::Conflict("agent tasks are disabled".into()),
+                StatusCode::CONFLICT,
+                "agent_tasks_unavailable",
+            ),
+            (
+                TaskError::Conflict("task or space is archived".into()),
+                StatusCode::CONFLICT,
+                "task_or_space_archived",
+            ),
+            (
+                TaskError::Conflict("task approval expired".into()),
+                StatusCode::CONFLICT,
+                "task_approval_expired",
+            ),
+            (
+                TaskError::Conflict("some unexpected internal conflict".into()),
+                StatusCode::CONFLICT,
+                "task_approval_conflict",
+            ),
+            (
+                TaskError::Invalid("bad C:\\path".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                TaskError::Forbidden("denied detail".into()),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+        ] {
+            let (s, c) = task_approval_error(&err);
+            assert_eq!(s, expected_status);
+            assert_eq!(c, expected_code);
+        }
     }
 }

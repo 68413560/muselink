@@ -199,6 +199,11 @@ export interface BatchAcceptSkipped {
   task_id: string;
   reason: string;
 }
+export interface BatchAcceptItem {
+  task_id: string;
+  expected_space_id?: string | null;
+  expected_change_seq?: number | null;
+}
 export interface BatchAcceptOutcome {
   accepted_ids: string[];
   skipped: BatchAcceptSkipped[];

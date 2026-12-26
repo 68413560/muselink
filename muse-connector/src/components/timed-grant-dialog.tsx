@@ -366,9 +366,6 @@ export default function TimedGrantDialog({
                 onClick={() => {
                   if (tier === "full") return;
                   setTier("full");
-                  if (preset === "custom_days" && Number(customDays) > 3) {
-                    setCustomDays("3");
-                  }
                   setSelectedIds((prev) => (prev.length > 1 ? [] : prev));
                 }}
                 className={`cursor-pointer rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
@@ -408,10 +405,7 @@ export default function TimedGrantDialog({
                 type="button"
                 size="sm"
                 variant={preset === "custom_days" ? "default" : "outline"}
-                onClick={() => {
-                  if (isFull && Number(customDays) > 3) setCustomDays("3");
-                  setPreset("custom_days");
-                }}
+                onClick={() => setPreset("custom_days")}
               >
                 {t("自定义天数")}
               </Button>
