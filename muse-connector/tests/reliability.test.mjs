@@ -2688,11 +2688,45 @@ test("Phase 3: batch accept dialog preselects only clean delivered tasks and pru
   // Push removes tsk_mid_2 while submission is in-flight.
   await update({ taskRows: tasksMid.slice(0, 2) });
   await page.evaluate(() => window.emitTasksChanged(611));
+  await page.waitForFunction(
+    () => document.querySelectorAll('[role="dialog"] input[type="checkbox"]').length === 2,
+  );
   assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 2);
   await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
   // Resolve deferred call as failed -> stays open in resultSummary mode and closes cleanly.
   await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "aborted" }));
   await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 9. P1-01d: Same-ID last_change_seq bump mid-submit keeps 3 rows, syncs 2 checked & button (2),
+  // empty error falls back to localized text, and failed batch never auto-retries.
+  await update({
+    taskRows: tasksMid,
+    batchAcceptOutcomes: [{ defer: true }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(620));
+  const callsBeforeSeqBump = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  await page.waitForFunction(() => (window.pendingBatchAccept?.length ?? 0) === 1);
+  const bumpedRows = [
+    tasksMid[0],
+    tasksMid[1],
+    mkReviewTask("tsk_mid_2", "Mid Task 2", 603, mkResult("tsk_mid_2", [])),
+  ];
+  await update({ taskRows: bumpedRows });
+  await page.evaluate(() => window.emitTasksChanged(621));
+  await page.waitForFunction(
+    () => document.querySelectorAll('[role="dialog"] input[type="checkbox"]:checked').length === 2,
+  );
+  assert.equal(await dialog.locator('input[type="checkbox"]').count(), 3);
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "" }));
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.getByRole("alert").getByText("请求失败").waitFor();
+  const callsAfterSeqBump = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  assert.equal(callsAfterSeqBump, callsBeforeSeqBump + 1);
   await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
 });
 

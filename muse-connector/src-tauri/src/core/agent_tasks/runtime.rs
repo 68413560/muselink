@@ -589,11 +589,11 @@ fn collect_active_mcp_workers(
         {
             continue;
         }
-        if let Some(ref w) = task.worker
-            && let Some(target) = infer_mcp_client_target_worker(&w.worker_kind).or_else(|| {
-                w.worker_name
-                    .as_deref()
-                    .and_then(infer_mcp_client_target_worker)
+        if task.worker.is_some()
+            && let Some(target) = task.claimed_worker_target.or_else(|| {
+                task.worker
+                    .as_ref()
+                    .and_then(|w| infer_mcp_client_target_worker(&w.worker_kind))
             })
         {
             active_task_targets.insert(target);
@@ -2184,6 +2184,7 @@ impl AgentTaskRuntime {
         let short_code = st.allocate_short_code();
         let token_rotation_epoch = self.access.token_rotation_epoch(&principal.token_id);
         let mut record = TaskRecord {
+            claimed_worker_target: None,
             space_default_worker: effective.default_worker,
             result_ack_required: false,
             result_acked_at: None,
@@ -4175,6 +4176,12 @@ impl AgentTaskRuntime {
         cli_run_id: Option<&str>,
     ) -> Result<McpClaimPayload, TaskError> {
         let worker_target = infer_mcp_client_target_worker(&worker.worker_kind);
+        let raw_worker_target = worker_target.or_else(|| {
+            worker
+                .worker_name
+                .as_deref()
+                .and_then(infer_mcp_client_target_worker)
+        });
         let worker_tool = worker_target.and_then(TargetWorker::as_managed_cli);
         worker.validate().map_err(TaskError::Invalid)?;
 
@@ -4278,6 +4285,7 @@ impl AgentTaskRuntime {
             let record = st.tasks.get_mut(task_id).unwrap();
             record.status = AgentTaskStatus::Claimed;
             record.worker = Some(worker.clone());
+            record.claimed_worker_target = raw_worker_target;
             record.to = Some(TaskEndpoint::agent(Some(&worker)));
             let expected_tool_p1 = record
                 .effective_target_worker()
@@ -4377,6 +4385,8 @@ impl AgentTaskRuntime {
                     None => {
                         let mut captured = git_ops::capture_baseline(&wt.effective_cwd);
                         git_ops::attach_managed_source_baseline(&mut captured, &source_cwd);
+                        // Preserved worktree whose original baseline record was lost/corrupted cannot certify clean auto-accept.
+                        captured.baseline_complete = Some(false);
                         captured
                     }
                 };
@@ -5949,6 +5959,7 @@ impl AgentTaskRuntime {
         {
             record.status = AgentTaskStatus::Queued;
             record.worker = None;
+            record.claimed_worker_target = None;
             record.to = Some(TaskEndpoint::agent(None));
             if let Some(run) = record.cli_executions.last_mut()
                 && run.handoff == record.handoff_count
@@ -7606,6 +7617,88 @@ mod tests {
             "control-char or truncated spoofed names must not resolve to TargetWorker::Dsh"
         );
         assert!(rt.snapshot().connected_mcp_workers.is_empty());
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p4b_expired_mcp_client_not_resurrected_by_truncated_worker_identity() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        // Register a real Dsh client, then age it past the 30-minute TTL.
+        rt.record_mcp_client_activity_with_eligibility(Some("dsh"), None, Some("dsh"), true, true);
+        assert_eq!(rt.connected_mcp_workers(), vec![TargetWorker::Dsh]);
+        rt.backdate_mcp_client_for_test("dsh", "2020-01-01T00:00:00Z");
+        assert!(rt.connected_mcp_workers().is_empty());
+
+        // 49-char worker_kind claiming an untargeted task must be rejected before claim validation truncates it.
+        let (_, v1) = rt
+            .submit_task(&p, v075_request("p4b-kind-spoof"), "local")
+            .unwrap();
+        let bad_kind = format!("dsh{}x", " ".repeat(45));
+        let mut w1 = worker();
+        w1.worker_kind = bad_kind;
+        w1.worker_name = None;
+        let err = rt.claim_task(&v1.task_id, w1, None);
+        assert!(
+            err.is_ok(),
+            "untargeted claim with non-matching 49-char kind should still pass validate <= 64 without truncating to 'dsh'"
+        );
+        assert!(rt.connected_mcp_workers().is_empty());
+
+        // Long worker_name whose first 80 chars truncate to "dsh" must not resurrect expired Dsh either.
+        let (_, v2) = rt
+            .submit_task(&p, v075_request("p4b-name-spoof"), "local")
+            .unwrap();
+        let mut w2 = worker();
+        w2.worker_id = "worker-2".into();
+        w2.worker_kind = "custom".into();
+        w2.worker_name = Some(format!("dsh{}x", " ".repeat(77)));
+        rt.claim_task(&v2.task_id, w2, None).unwrap();
+        assert!(
+            rt.connected_mcp_workers().is_empty(),
+            "expired Dsh must not be resurrected by display-truncated worker_kind/worker_name"
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p4b_reused_worktree_missing_baseline_fails_closed() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(v075_policy(AcceptanceMode::AutoWhenClean)),
+        )
+        .unwrap();
+        let mut req = v075_request("p4b-missing-baseline-reuse");
+        req.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+        let (_, view) = rt.submit_task(&p, req, "local").unwrap();
+        let id = view.task_id;
+        let claimed = rt.claim_task(&id, worker(), None).unwrap();
+        let src_dir = PathBuf::from(&claimed.effective_cwd).join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("work.txt"), "hello\n").unwrap();
+        rt.release_claim(&id, "worker-1", "handoff", None).unwrap();
+
+        // Simulate lost/corrupted baseline record while keeping preserved worktree.
+        {
+            let mut st = rt.write_state();
+            st.baselines.remove(&id);
+        }
+        let baseline_path = rt.task_dir_for_test(&id).join("baseline.json");
+        let _ = std::fs::remove_file(&baseline_path);
+
+        rt.claim_task(&id, worker(), None).unwrap();
+        let res = rt.submit_result(&id, "worker-1", result_input()).unwrap();
+        assert_eq!(res.status, AgentTaskStatus::AwaitingReview);
+        let detail = rt
+            .get_task_detail(&id)
+            .unwrap()
+            .events
+            .last()
+            .and_then(|e| e.detail.clone())
+            .unwrap_or_default();
+        assert!(detail.contains("evidence_incomplete"), "{detail}");
 
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -11805,6 +11898,7 @@ mod tests {
                             archived: bool| {
             let created_iso = created_at.to_rfc3339();
             TaskRecord {
+                claimed_worker_target: None,
                 space_default_worker: None,
                 result_ack_required: false,
                 result_acked_at: None,

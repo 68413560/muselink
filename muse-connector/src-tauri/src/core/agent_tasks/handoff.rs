@@ -331,6 +331,7 @@ impl AgentTaskRuntime {
         let actor = format!("worker:{}", worker.worker_id);
         let short_code = st.allocate_short_code();
         let mut task = TaskRecord {
+            claimed_worker_target: None,
             space_default_worker: None,
             result_ack_required: false,
             result_acked_at: None,

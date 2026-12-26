@@ -1221,6 +1221,10 @@ export default function TasksPage({
     }
     return out;
   }, [batchAcceptDialog, awaitingReviewTasksInSpace]);
+  const visibleSelectedIdSet = useMemo(
+    () => new Set(visibleSelectedEntries.map((item) => item.task_id)),
+    [visibleSelectedEntries],
+  );
   const isBatchAcceptSubmitting = Boolean(batchAcceptDialog?.submitting);
   const openBatchAcceptDialog = () => {
     const selected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
@@ -1297,6 +1301,10 @@ export default function TasksPage({
     let failedChunkIndex: number | null = null;
     let currentChunkIndex = 0;
     let errorMessage: string | undefined;
+    const formatBatchError = (raw: string | undefined) => {
+      const trimmed = (raw ?? "").trim();
+      return trimmed ? diagnostic(trimmed) : t("请求失败");
+    };
     try {
       for (let i = 0; i < items.length; i += CHUNK_SIZE) {
         currentChunkIndex = i;
@@ -1309,7 +1317,7 @@ export default function TasksPage({
         );
         if (!res.ok) {
           failedChunkIndex = i;
-          errorMessage = res.error || t("请求失败");
+          errorMessage = formatBatchError(res.error);
           break;
         }
         acceptedIds.push(...res.data.accepted_ids);
@@ -1317,7 +1325,7 @@ export default function TasksPage({
       }
     } catch (err) {
       failedChunkIndex = currentChunkIndex;
-      errorMessage = err instanceof Error ? err.message : String(err);
+      errorMessage = formatBatchError(err instanceof Error ? err.message : String(err));
     }
     await loadTasks();
     if (!mountedRef.current) return;
@@ -2219,10 +2227,7 @@ export default function TasksPage({
               ) : null}
               <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1">
                 {awaitingReviewTasksInSpace.map((item) => {
-                  const checked = Object.prototype.hasOwnProperty.call(
-                    batchAcceptDialog.selected,
-                    item.task_id,
-                  );
+                  const checked = visibleSelectedIdSet.has(item.task_id);
                   const missingResult = !item.latest_result;
                   const missingSeq = typeof item.last_change_seq !== "number";
                   const hasDrift =
@@ -2241,7 +2246,7 @@ export default function TasksPage({
                             setBatchAcceptDialog((prev) => {
                               if (!prev || typeof item.last_change_seq !== "number") return prev;
                               const next = { ...prev.selected };
-                              if (Object.prototype.hasOwnProperty.call(next, item.task_id)) {
+                              if (visibleSelectedIdSet.has(item.task_id)) {
                                 delete next[item.task_id];
                               } else {
                                 next[item.task_id] = {

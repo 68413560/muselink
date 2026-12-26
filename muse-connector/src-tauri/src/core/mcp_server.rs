@@ -382,14 +382,14 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .and_then(Value::as_str)
                 .filter(|s| !s.chars().any(char::is_control))
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && s.len() <= 64);
             let raw_title = params
                 .get("clientInfo")
                 .and_then(|c| c.get("title"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.chars().any(char::is_control))
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && s.len() <= 64);
             let from_client_info = resolve_initialize_client_name(raw_name, raw_title);
             let cap_eligible = from_client_info.is_some() || strict_ua_eligible;
             let client_name = from_client_info.or_else(|| ua_fallback.clone());
@@ -493,6 +493,9 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let invalid_worker_kind_arg = args
+                .get("worker_kind")
+                .is_some_and(|v| !v.is_null() && worker_kind_arg(v).is_err());
             let validated_worker_kind = args
                 .get("worker_kind")
                 .and_then(|v| worker_kind_arg(v).ok());
@@ -501,7 +504,7 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 .and_then(Value::as_str)
                 .filter(|s| !s.chars().any(char::is_control))
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && s.len() <= 64);
             let (inferred_worker, name_cap_eligible) = if let Some(ref s) = session_info {
                 (Some(s.name.as_str()), s.capability_eligible)
             } else if let Some(wn) = worker_name_arg {
@@ -526,13 +529,15 @@ async fn handle_mcp_post(State(state): State<LocalMcpState>, req: Request) -> Re
                 validated_worker_kind
             };
             let version = session_info.as_ref().and_then(|s| s.version.as_deref());
-            state.tasks.record_mcp_client_activity_with_eligibility(
-                inferred_worker,
-                version,
-                recorded_worker_kind,
-                true,
-                name_cap_eligible,
-            );
+            if !invalid_worker_kind_arg {
+                state.tasks.record_mcp_client_activity_with_eligibility(
+                    inferred_worker,
+                    version,
+                    recorded_worker_kind,
+                    true,
+                    name_cap_eligible,
+                );
+            }
             let tasks = state.tasks.clone();
             let call_res = tauri::async_runtime::spawn_blocking(move || {
                 dispatch_tool_with_session(&tasks, &tool_name, args, session_target)
@@ -1288,6 +1293,82 @@ mod tests {
         }
         assert_eq!(worker_kind_arg(&json!(" cursor ")).unwrap(), "cursor");
         assert_eq!(worker_kind_arg(&json!("curser")).unwrap(), "curser");
+    }
+
+    #[tokio::test]
+    async fn p4b_invalid_initialize_and_worker_kind_do_not_register_or_refresh_activity() {
+        let base = std::env::temp_dir().join(format!("muselink-mcp-p4b-{}", token::generate()));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::StrictApproval,
+            access,
+        );
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let app = router(mcp_state);
+
+        let too_long = format!("dsh{}x", " ".repeat(62));
+        for bad in ["ds\0h", too_long.as_str()] {
+            let init = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "clientInfo": { "name": bad, "title": bad, "version": "1.0" } }
+            });
+            let _ = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::HOST, "127.0.0.1:18796")
+                        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                        .body(Body::from(serde_json::to_vec(&init).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(rt.connected_mcp_workers().is_empty());
+        assert!(rt.snapshot().mcp_clients.is_empty());
+
+        let bad_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "muselink_list_tasks",
+                "arguments": { "worker_kind": too_long }
+            }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::from(serde_json::to_vec(&bad_call).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["result"]["isError"], json!(true));
+        assert!(rt.connected_mcp_workers().is_empty());
+        assert!(rt.snapshot().mcp_clients.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

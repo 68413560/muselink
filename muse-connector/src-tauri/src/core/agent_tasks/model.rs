@@ -436,10 +436,14 @@ pub struct WorkerIdentity {
 
 impl WorkerIdentity {
     pub fn validate(&mut self) -> Result<(), String> {
-        self.worker_kind = sanitize_single_line(&self.worker_kind, 48);
-        if self.worker_kind.is_empty() {
-            return Err("worker_kind is required".to_owned());
+        if self.worker_kind.chars().any(char::is_control) {
+            return Err("invalid worker_kind".to_owned());
         }
+        let trimmed_kind = self.worker_kind.trim();
+        if trimmed_kind.is_empty() || trimmed_kind.len() > 64 {
+            return Err("worker_kind is required (max 64 bytes)".to_owned());
+        }
+        self.worker_kind = trimmed_kind.to_owned();
         self.worker_id = sanitize_single_line(&self.worker_id, 96);
         if self.worker_id.is_empty() {
             return Err("worker_id is required".to_owned());
@@ -1097,6 +1101,9 @@ pub struct TaskRecord {
     pub managed_worktree: Option<ManagedWorktreeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerIdentity>,
+    /// 由认领前原始 `worker_kind` / `worker_name` 推断并固化的目标工具枚举，供活跃能力集合直接读取而不再反推展示串。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_worker_target: Option<TargetWorker>,
     pub revision: u32,
     pub event_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
