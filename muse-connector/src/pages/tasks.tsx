@@ -11,7 +11,7 @@ import {
 } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
+import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, RotateCcw, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { cliToolMeta, isManagedCliTool, targetWorkerMeta } from "@/lib/cli-tools";
 import { useLanguage } from "@/lib/i18n";
@@ -31,6 +31,7 @@ import {
   trashCopy,
 } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -42,15 +43,21 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   formatBytes,
+  type AcceptanceMode,
+  type AgentTaskInboxMode,
+  type BatchAcceptOutcome,
   type BridgeModel,
   type LocalCliTool,
+  type SpacePolicy,
   type TargetWorker,
   type TaskDeleteOutcome,
   type TaskDetailView,
   type TaskSpaceSummary,
+  type WorkspaceMode,
 } from "@/lib/use-bridge";
 
 type ApprovalResult = Pick<TaskDetailView, "status" | "last_change_seq" | "terminal_reason" | "updated_at">;
@@ -68,7 +75,52 @@ function formatCountdown(seconds: number): string {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-const EXTERNAL_MCP_WORKERS: TargetWorker[] = ["cursor", "omp", "opencode", "windsurf", "cline"];
+const EXTERNAL_MCP_WORKERS: TargetWorker[] = [
+  "cursor",
+  "workbuddy",
+  "codebuddy",
+  "dsh",
+  "omp",
+  "opencode",
+  "windsurf",
+  "cline",
+];
+const ALL_SPACE_POLICY_WORKERS: TargetWorker[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "cursor",
+  "workbuddy",
+  "codebuddy",
+  "dsh",
+  "omp",
+  "opencode",
+  "windsurf",
+  "cline",
+];
+const INHERIT_VALUE = "__inherit__";
+
+function normalizeSpacePolicy(policy: SpacePolicy | null | undefined): SpacePolicy | null {
+  if (!policy) return null;
+  const next: SpacePolicy = {};
+  if (policy.inbox_mode) next.inbox_mode = policy.inbox_mode;
+  if (policy.workspace_mode) next.workspace_mode = policy.workspace_mode;
+  if (policy.default_worker) next.default_worker = policy.default_worker;
+  if (policy.acceptance_mode) next.acceptance_mode = policy.acceptance_mode;
+  if (policy.force_plan_review === true) next.force_plan_review = true;
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+function spacePolicyKey(policy: SpacePolicy | null | undefined): string {
+  const n = normalizeSpacePolicy(policy);
+  return JSON.stringify([
+    n?.inbox_mode ?? null,
+    n?.workspace_mode ?? null,
+    n?.default_worker ?? null,
+    n?.acceptance_mode ?? null,
+    n?.force_plan_review ?? null,
+  ]);
+}
 
 function computeRemainingSec(baseSec: number, receivedTick?: number, nowTick = performance.now()): number {
   const elapsedSec = receivedTick !== undefined ? Math.max(0, (nowTick - receivedTick) / 1000) : 0;
@@ -248,13 +300,19 @@ export default function TasksPage({
   );
   const openMcp = () => onOpenMcpModal?.();
 
-  // 新建空间 / 编辑空间上下文弹窗状态
+  // 新建空间 / 编辑空间上下文与策略弹窗状态
   const [spaceDialog, setSpaceDialog] = useState<{
     mode: "create" | "edit";
     spaceId: string | null;
     isDefault: boolean;
     name: string;
     description: string;
+    policy: SpacePolicy;
+    initialPolicy: SpacePolicy | null;
+  } | null>(null);
+  const [batchAcceptDialog, setBatchAcceptDialog] = useState<{
+    selectedIds: string[];
+    submitting: boolean;
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
@@ -613,16 +671,21 @@ export default function TasksPage({
       isDefault: false,
       name: "",
       description: "",
+      policy: {},
+      initialPolicy: null,
     });
   };
 
   const openEditSpaceContext = (space: TaskSpaceSummary) => {
+    const initial = normalizeSpacePolicy(space.policy);
     setSpaceDialog({
       mode: "edit",
       spaceId: space.space_id,
       isDefault: space.space_id === "default",
       name: space.space_id === "default" ? t("默认空间") : space.name,
       description: space.description ?? "",
+      policy: initial ? { ...initial } : {},
+      initialPolicy: initial,
     });
   };
 
@@ -652,6 +715,9 @@ export default function TasksPage({
     }
     if (!spaceDialog.spaceId) return;
     if (!spaceDialog.isDefault && !trimmedName) return;
+    const nextPolicy = normalizeSpacePolicy(spaceDialog.policy);
+    const policyChanged =
+      spacePolicyKey(nextPolicy) !== spacePolicyKey(spaceDialog.initialPolicy);
     const res = await bridge.run(
       t("正在保存空间设置"),
       "update_task_space",
@@ -660,9 +726,23 @@ export default function TasksPage({
         name: spaceDialog.isDefault ? null : trimmedName,
         description: trimmedDesc,
       },
-      t("空间设置已保存"),
+      policyChanged ? undefined : t("空间设置已保存"),
     );
-    if (res.ok) setSpaceDialog(null);
+    if (!res.ok) return;
+    if (policyChanged) {
+      const policyRes = await bridge.run(
+        t("正在保存空间策略"),
+        "set_task_space_policy",
+        {
+          spaceId: spaceDialog.spaceId,
+          policy: nextPolicy,
+        },
+        t("空间设置已保存"),
+      );
+      if (!policyRes.ok) return;
+      void loadTasks();
+    }
+    setSpaceDialog(null);
   };
 
   const handleArchiveSpace = (space: TaskSpaceSummary, spaceName: string) => {
@@ -1107,6 +1187,54 @@ export default function TasksPage({
     const ts = Date.parse(c.last_seen_at);
     return Number.isFinite(ts) && serverNowMs - ts <= 15 * 60 * 1000;
   });
+  const awaitingReviewTasksInSpace = useMemo(
+    () =>
+      canvasTasks.filter(
+        (item) => item.status === "awaiting_review" && !isReverseHandoff(item),
+      ),
+    [canvasTasks],
+  );
+  const openBatchAcceptDialog = () => {
+    const cleanIds = awaitingReviewTasksInSpace
+      .filter((item) => (item.latest_result?.git_evidence.drift_warnings.length ?? 0) === 0)
+      .map((item) => item.task_id);
+    setBatchAcceptDialog({
+      selectedIds:
+        cleanIds.length > 0
+          ? cleanIds
+          : awaitingReviewTasksInSpace.map((item) => item.task_id),
+      submitting: false,
+    });
+  };
+  const confirmBatchAccept = async () => {
+    if (!batchAcceptDialog || batchAcceptDialog.submitting || batchAcceptDialog.selectedIds.length === 0) {
+      return;
+    }
+    setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: true } : null));
+    try {
+      const res = await bridge.run<BatchAcceptOutcome>(
+        t("正在批量验收任务"),
+        "batch_accept_agent_tasks",
+        { taskIds: batchAcceptDialog.selectedIds, note: null },
+        undefined,
+      );
+      if (res.ok) {
+        const accepted = res.data.accepted_ids.length;
+        const skipped = res.data.skipped.length;
+        if (skipped > 0) {
+          toast.success(t("已验收 {0} 条任务，跳过 {1} 条", accepted, skipped));
+        } else {
+          toast.success(t("已验收 {0} 条任务", accepted));
+        }
+        setBatchAcceptDialog(null);
+        await loadTasks();
+      } else {
+        setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
+      }
+    } catch {
+      setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: false } : null));
+    }
+  };
   const pendingApprovalTasksInSpace = useMemo(
     () => canvasTasks.filter((item) => item.status === "awaiting_approval"),
     [canvasTasks],
@@ -1296,8 +1424,26 @@ export default function TasksPage({
       noConnectedAgent ||
       eligibleMuseCount === 0 ||
       showLegacyBriefNotice ||
-      pendingApprovalTasksInSpace.length >= 2 ? (
+      pendingApprovalTasksInSpace.length >= 2 ||
+      awaitingReviewTasksInSpace.length >= 2 ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
+          {awaitingReviewTasksInSpace.length >= 2 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs">
+              <span className="text-foreground tabular-nums">
+                {t("当前空间有 {0} 条已完成交付待验收。", awaitingReviewTasksInSpace.length)}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                className="h-7 px-2.5 text-xs"
+                onClick={openBatchAcceptDialog}
+              >
+                <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+                {t("批量验收（{0}）", awaitingReviewTasksInSpace.length)}
+              </Button>
+            </div>
+          ) : null}
           {pendingApprovalTasksInSpace.length >= 2 ? (() => {
             const expiryValues = pendingApprovalTasksInSpace
               .map((item) => approvalBaseExpiryMap.get(item.task_id))
@@ -1569,6 +1715,224 @@ export default function TasksPage({
                   {t("最多 2,000 字；本机 Agent 接取此空间内的任务时会自动带上，平时不填也可以。")}
                 </FieldDescription>
               </Field>
+              {spaceDialog.mode === "edit" ? (() => {
+                const draftPolicy = spaceDialog.policy;
+                const hasOverrides = normalizeSpacePolicy(draftPolicy) !== null;
+                const selectedWorker = draftPolicy.default_worker ?? null;
+                const workerNotAutoAllowed = Boolean(
+                  selectedWorker &&
+                    (!isManagedCliTool(selectedWorker) ||
+                      !cliRunner?.auto_run_enabled ||
+                      !(cliRunner?.allowed_auto_tools ?? []).includes(selectedWorker)),
+                );
+                return (
+                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/25 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        {t("空间协作策略")}
+                      </span>
+                      {hasOverrides ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                          onClick={() =>
+                            setSpaceDialog((prev) => (prev ? { ...prev, policy: {} } : null))
+                          }
+                        >
+                          <RotateCcw className="size-3" />
+                          {t("恢复继承全局")}
+                        </Button>
+                      ) : null}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-worker" className="text-[11px]">
+                          {t("默认执行工具")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.default_worker ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      default_worker:
+                                        val === INHERIT_VALUE ? null : (val as TargetWorker),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-worker" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>
+                              {t("不指定（沿用全局默认）")}
+                            </SelectItem>
+                            {ALL_SPACE_POLICY_WORKERS.map((worker) => (
+                              <SelectItem key={worker} value={worker}>
+                                {targetWorkerMeta(worker).label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-inbox" className="text-[11px]">
+                          {t("收件确认方式")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.inbox_mode ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      inbox_mode:
+                                        val === INHERIT_VALUE ? null : (val as AgentTaskInboxMode),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-inbox" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>{t("继承全局设置")}</SelectItem>
+                            <SelectItem value="strict_approval">
+                              {t("每条任务先人工确认")}
+                            </SelectItem>
+                            <SelectItem value="notify_direct">
+                              {t("通知后直接入队")}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-workspace" className="text-[11px]">
+                          {t("默认工作区")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.workspace_mode ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      workspace_mode:
+                                        val === INHERIT_VALUE ? null : (val as WorkspaceMode),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-workspace" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>{t("继承全局设置")}</SelectItem>
+                            <SelectItem value="managed_worktree">
+                              {t("独立副本（Worktree）")}
+                            </SelectItem>
+                            <SelectItem value="inplace">{t("原目录修改")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-acceptance" className="text-[11px]">
+                          {t("验收方式")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.acceptance_mode ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      acceptance_mode:
+                                        val === INHERIT_VALUE ? null : (val as AcceptanceMode),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-acceptance" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>
+                              {t("默认（Muse 或人工均可验收）")}
+                            </SelectItem>
+                            <SelectItem value="user">{t("仅桌面人工验收")}</SelectItem>
+                            <SelectItem value="auto_when_clean">
+                              {t("干净时自动验收")}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-0.5">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-foreground">
+                          {t("强制先审方案")}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {t("开启后，此空间内任务须先经方案批准才能提交交付结果。")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={draftPolicy.force_plan_review === true}
+                        onCheckedChange={(checked) =>
+                          setSpaceDialog((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  policy: {
+                                    ...prev.policy,
+                                    force_plan_review: checked ? true : null,
+                                  },
+                                }
+                              : null,
+                          )
+                        }
+                      />
+                    </div>
+
+                    {workerNotAutoAllowed ? (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {t("所选工具当前未纳入全局自动启动白名单（或为仅认领客户端），将仅作定向待领，不会绕过全局开关自动启动。")}
+                      </p>
+                    ) : null}
+
+                    {draftPolicy.acceptance_mode === "auto_when_clean" ? (
+                      <p className="text-[11px] leading-relaxed text-status-warning">
+                        {t("仅在 Git 证据完整且零漂移、零敏感/越界路径、零待验证项与无失败自检项时自动验收；其余情况自动回退人工复核，并保留待 Muse 签收记录。")}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })() : null}
             </div>
           ) : null}
           <DialogFooter>
@@ -1580,6 +1944,82 @@ export default function TasksPage({
               onClick={() => void handleSaveSpaceDialog()}
             >
               {spaceDialog?.mode === "edit" ? t("保存设置") : t("创建空间")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 批量验收待审阅交付弹窗 */}
+      <Dialog
+        open={batchAcceptDialog !== null}
+        onOpenChange={(open) => {
+          if (!open && !batchAcceptDialog?.submitting) setBatchAcceptDialog(null);
+        }}
+      >
+        <DialogContent className="max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle>{t("批量验收待审阅交付")}</DialogTitle>
+            <DialogDescription>
+              {t("勾选确认验收的任务；存在代码漂移警告的任务默认不勾选，建议先打开核对。")}
+            </DialogDescription>
+          </DialogHeader>
+          {batchAcceptDialog ? (
+            <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto pr-1">
+              {awaitingReviewTasksInSpace.map((item) => {
+                const checked = batchAcceptDialog.selectedIds.includes(item.task_id);
+                const hasDrift = (item.latest_result?.git_evidence.drift_warnings.length ?? 0) > 0;
+                return (
+                  <label
+                    key={item.task_id}
+                    className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs hover:bg-muted/40"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={batchAcceptDialog.submitting}
+                        onChange={() =>
+                          setBatchAcceptDialog((prev) => {
+                            if (!prev) return null;
+                            const next = prev.selectedIds.includes(item.task_id)
+                              ? prev.selectedIds.filter((id) => id !== item.task_id)
+                              : [...prev.selectedIds, item.task_id];
+                            return { ...prev, selectedIds: next };
+                          })
+                        }
+                        className="size-3.5 shrink-0 cursor-pointer accent-checkbox-info"
+                      />
+                      <span className="truncate font-medium text-foreground">
+                        {item.spec.title}
+                      </span>
+                    </div>
+                    {hasDrift ? (
+                      <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                        {t("含漂移警告")}
+                      </Badge>
+                    ) : null}
+                  </label>
+                );
+              })}
+            </div>
+          ) : null}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={Boolean(batchAcceptDialog?.submitting)}
+              onClick={() => setBatchAcceptDialog(null)}
+            >
+              {t("取消")}
+            </Button>
+            <Button
+              disabled={
+                !batchAcceptDialog ||
+                batchAcceptDialog.submitting ||
+                batchAcceptDialog.selectedIds.length === 0
+              }
+              onClick={() => void confirmBatchAccept()}
+            >
+              {t("验收已选（{0}）", batchAcceptDialog?.selectedIds.length ?? 0)}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1650,7 +2090,9 @@ export default function TasksPage({
                         (r) => r.task_id === requeueDialog.task.task_id,
                       ) ?? null;
                     const managedCliActive =
-                      requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
+                      requeueCliRun?.state === "starting" ||
+                      requeueCliRun?.state === "running" ||
+                      requeueCliRun?.state === "verifying";
                     if (requeueDialog.task.cli_interrupted || !mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
                       return null;
                     }

@@ -70,6 +70,9 @@ pub enum TargetWorker {
     Opencode,
     Windsurf,
     Cline,
+    Workbuddy,
+    Codebuddy,
+    Dsh,
 }
 
 impl From<LocalCliTool> for TargetWorker {
@@ -88,7 +91,14 @@ impl TargetWorker {
             Self::Claude => Some(LocalCliTool::Claude),
             Self::Codex => Some(LocalCliTool::Codex),
             Self::Antigravity => Some(LocalCliTool::Antigravity),
-            Self::Cursor | Self::Omp | Self::Opencode | Self::Windsurf | Self::Cline => None,
+            Self::Cursor
+            | Self::Omp
+            | Self::Opencode
+            | Self::Windsurf
+            | Self::Cline
+            | Self::Workbuddy
+            | Self::Codebuddy
+            | Self::Dsh => None,
         }
     }
 
@@ -102,6 +112,9 @@ impl TargetWorker {
             Self::Opencode => "opencode",
             Self::Windsurf => "windsurf",
             Self::Cline => "cline",
+            Self::Workbuddy => "workbuddy",
+            Self::Codebuddy => "codebuddy",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -115,6 +128,9 @@ impl TargetWorker {
             Self::Opencode => "OpenCode",
             Self::Windsurf => "Windsurf",
             Self::Cline => "Cline",
+            Self::Workbuddy => "WorkBuddy",
+            Self::Codebuddy => "CodeBuddy",
+            Self::Dsh => "DeepSeek Harness",
         }
     }
 }
@@ -149,6 +165,15 @@ pub(crate) fn parse_target_worker(raw: &str) -> Result<TargetWorker, String> {
         }
         "windsurf" | "windsurf-ide" | "windsurf_ide" => Ok(TargetWorker::Windsurf),
         "cline" | "roo-cline" | "roo_cline" | "roo-code" | "roo_code" => Ok(TargetWorker::Cline),
+        "workbuddy" | "work-buddy" | "work_buddy" | "workbuddy-desktop" | "workbuddy_desktop" => {
+            Ok(TargetWorker::Workbuddy)
+        }
+        "codebuddy" | "code-buddy" | "code_buddy" | "codebuddy-ide" | "codebuddy_ide" => {
+            Ok(TargetWorker::Codebuddy)
+        }
+        "dsh" | "deepseek-harness" | "deepseek_harness" | "dsh-cli" | "dsh_cli" => {
+            Ok(TargetWorker::Dsh)
+        }
         _ => Err("unsupported target_worker".into()),
     }
 }
@@ -207,6 +232,13 @@ fn known_mcp_client_base(lower: &str) -> Option<TargetWorker> {
         "windsurf-vscode" | "windsurf_vscode" | "windsurf-desktop" | "windsurf_desktop"
         | "windsurf-mcp" | "windsurf_mcp" => Some(TargetWorker::Windsurf),
         "cline-vscode" | "cline_vscode" | "cline-mcp" | "cline_mcp" => Some(TargetWorker::Cline),
+        "workbuddy-mcp" | "workbuddy_mcp" | "workbuddy-client" | "workbuddy_client"
+        | "workbuddy-agent" | "workbuddy_agent" => Some(TargetWorker::Workbuddy),
+        "codebuddy-mcp" | "codebuddy_mcp" | "codebuddy-vscode" | "codebuddy_vscode"
+        | "codebuddy-desktop" | "codebuddy_desktop" => Some(TargetWorker::Codebuddy),
+        "dsh-mcp" | "dsh_mcp" | "deepseek-harness-mcp" | "deepseek_harness_mcp" => {
+            Some(TargetWorker::Dsh)
+        }
         _ => None,
     }
 }
@@ -5035,6 +5067,48 @@ mod tests {
                 "must reject non-version suffix `{rejected}`"
             );
         }
+    }
+
+    #[test]
+    fn issue75_claim_only_target_workers_parse_and_infer() {
+        for (raw, expected) in [
+            ("workbuddy", TargetWorker::Workbuddy),
+            ("work-buddy", TargetWorker::Workbuddy),
+            ("WorkBuddy Desktop", TargetWorker::Workbuddy),
+            ("codebuddy", TargetWorker::Codebuddy),
+            ("codebuddy-ide", TargetWorker::Codebuddy),
+            ("dsh", TargetWorker::Dsh),
+            ("deepseek-harness", TargetWorker::Dsh),
+            ("deepseek_harness", TargetWorker::Dsh),
+            ("DeepSeek Harness", TargetWorker::Dsh),
+        ] {
+            let parsed = parse_target_worker(raw).unwrap();
+            assert_eq!(parsed, expected, "parse_target_worker({raw})");
+            assert_eq!(parsed.as_managed_cli(), None);
+        }
+        for (client, expected) in [
+            ("WorkBuddy", TargetWorker::Workbuddy),
+            ("WorkBuddy/1.2.0", TargetWorker::Workbuddy),
+            ("workbuddy-mcp", TargetWorker::Workbuddy),
+            ("CodeBuddy", TargetWorker::Codebuddy),
+            ("CodeBuddy-vscode", TargetWorker::Codebuddy),
+            ("codebuddy-mcp/0.9.1", TargetWorker::Codebuddy),
+            ("dsh", TargetWorker::Dsh),
+            ("deepseek-harness/0.5.0", TargetWorker::Dsh),
+            ("dsh-mcp", TargetWorker::Dsh),
+        ] {
+            assert_eq!(
+                infer_mcp_client_target_worker(client),
+                Some(expected),
+                "infer_mcp_client_target_worker({client})"
+            );
+        }
+        assert_eq!(TargetWorker::Workbuddy.id(), "workbuddy");
+        assert_eq!(TargetWorker::Codebuddy.id(), "codebuddy");
+        assert_eq!(TargetWorker::Dsh.id(), "dsh");
+        assert_eq!(TargetWorker::Workbuddy.label(), "WorkBuddy");
+        assert_eq!(TargetWorker::Codebuddy.label(), "CodeBuddy");
+        assert_eq!(TargetWorker::Dsh.label(), "DeepSeek Harness");
     }
 
     #[tokio::test]

@@ -7408,6 +7408,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue75_workbuddy_codebuddy_dsh_routing_capabilities_and_anti_misclaim() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+
+        for (target_in, expected_id) in [
+            ("workbuddy", "workbuddy"),
+            ("codebuddy", "codebuddy"),
+            ("deepseek-harness", "dsh"),
+        ] {
+            let task = e
+                .http(
+                    a,
+                    "",
+                    Some(json!({
+                        "title": format!("Task for {expected_id}"),
+                        "goal": "Run claim-only task",
+                        "root": "work",
+                        "cwd": "repo",
+                        "acceptance_criteria": ["ok"],
+                        "out_of_scope": ["no extra changes"],
+                        "require_plan_review": false,
+                        "workspace_mode": "inplace",
+                        "idempotency_key": format!("issue75-{expected_id}"),
+                        "target_worker": target_in
+                    })),
+                    202,
+                )
+                .await;
+            let id = task["task_id"].as_str().unwrap();
+            assert_eq!(task["target_worker"], expected_id);
+            assert_eq!(task["effective_target_worker"], expected_id);
+
+            // Wrong worker cannot claim a workbuddy/codebuddy/dsh-targeted task.
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": id, "worker_id": "stealer", "worker_kind": "claude"}),
+                false,
+            )
+            .await;
+
+            // Matching worker claims cleanly.
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": id, "worker_id": format!("w-{expected_id}"), "worker_kind": expected_id}),
+                true,
+            )
+            .await;
+        }
+
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.record_mcp_client_activity(Some("WorkBuddy/1.2.0"), Some("1.2.0"), None);
+        tasks.record_mcp_client_activity(Some("CodeBuddy"), Some("0.8.0"), None);
+        tasks.record_mcp_client_activity(Some("deepseek-harness/0.5.0"), Some("0.5.0"), None);
+        let tasks_ref = tasks.clone();
+        e.env.state.attach_task_capabilities(Arc::new(move || {
+            crate::core::api::AgentTaskCapabilities {
+                enabled: false,
+                default_worker: None,
+                available_workers: Vec::new(),
+                connected_mcp_workers: tasks_ref.connected_mcp_workers(),
+            }
+        }));
+        let caps = e.http(a, "/capabilities", None, 200).await;
+        let connected = caps["connected_mcp_workers"].as_array().unwrap();
+        for expected in ["workbuddy", "codebuddy", "dsh"] {
+            assert!(
+                connected.iter().any(|v| v == expected),
+                "expected {expected} in {connected:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn task_comment_and_worker_progress_wake_both_pollers() {
         let e = CollaborationEnv::new();
         let a = &e.a.secret;

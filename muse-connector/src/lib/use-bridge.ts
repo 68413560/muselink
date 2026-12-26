@@ -180,17 +180,42 @@ export interface AgentTokenView {
   has_effective_grant: boolean;
   has_pending_secret: boolean;
 }
+export type AcceptanceMode = "user" | "muse" | "auto_when_clean";
+export interface SpacePolicy {
+  inbox_mode?: AgentTaskInboxMode | null;
+  workspace_mode?: WorkspaceMode | null;
+  default_worker?: TargetWorker | null;
+  acceptance_mode?: AcceptanceMode | null;
+  force_plan_review?: boolean | null;
+}
+export interface EffectivePolicy {
+  inbox_mode: AgentTaskInboxMode;
+  workspace_mode: WorkspaceMode;
+  default_worker?: TargetWorker | null;
+  acceptance_mode: AcceptanceMode;
+  force_plan_review: boolean;
+}
+export interface BatchAcceptSkipped {
+  task_id: string;
+  reason: string;
+}
+export interface BatchAcceptOutcome {
+  accepted_ids: string[];
+  skipped: BatchAcceptSkipped[];
+}
 export interface TaskSpace {
   space_id: string;
   name: string;
   description?: string | null;
   default_root?: string | null;
   default_cwd_rel?: string | null;
+  policy?: SpacePolicy | null;
   archived: boolean;
   created_at: string;
   updated_at: string;
 }
 export interface TaskSpaceSummary extends TaskSpace {
+  effective_policy?: EffectivePolicy;
   total_tasks: number;
   active_tasks: number;
   archived_tasks: number;
@@ -274,6 +299,9 @@ export type LocalCliTool = "claude" | "codex" | "antigravity";
 export type TargetWorker =
   | LocalCliTool
   | "cursor"
+  | "workbuddy"
+  | "codebuddy"
+  | "dsh"
   | "omp"
   | "opencode"
   | "windsurf"
@@ -293,7 +321,7 @@ export interface DetectedCliTool {
 export interface CliRunView {
   task_id: string;
   tool: LocalCliTool;
-  state: "starting" | "running" | "exited" | "failed" | "stopped" | string;
+  state: "starting" | "running" | "verifying" | "exited" | "failed" | "stopped" | string;
   started_at: string;
   finished_at?: string | null;
   exit_code?: number | null;
@@ -485,6 +513,11 @@ export interface CliModelChoices {
 }
 
 export interface TaskDetailView {
+  space_default_worker?: TargetWorker | null;
+  effective_acceptance_mode?: AcceptanceMode;
+  effective_require_plan_review?: boolean;
+  result_ack_required?: boolean;
+  result_acked_at?: string | null;
   target_worker?: TargetWorker | null;
   effective_target_worker?: TargetWorker | null;
   routing_override?: TargetWorker | null;

@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -572,6 +573,13 @@ export function TaskSidebar({
                     <FolderOpen className="size-3.5 shrink-0 opacity-90" />
                   )}
                   <span className="truncate">{spaceLabel}</span>
+                  {space.policy && Object.values(space.policy).some((v) => v !== null && v !== undefined) ? (
+                    <AppTooltip content={t("已配置空间协作策略")} side="right">
+                      <span className="inline-flex shrink-0 items-center text-muted-foreground/75">
+                        <SlidersHorizontal className="size-3" />
+                      </span>
+                    </AppTooltip>
+                  ) : null}
                   <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-1">
                     {collapsed && attentionCount > 0 ? (
                       <span

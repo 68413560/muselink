@@ -399,7 +399,10 @@ export function TaskDetail({
   const effectiveTargetAvailable = Boolean(
     effectiveTargetManaged && availableCliTools.some((item) => item.tool === effectiveTarget),
   );
-  const cliActiveNow = cliRun?.state === "starting" || cliRun?.state === "running";
+  const cliActiveNow =
+    cliRun?.state === "starting" ||
+    cliRun?.state === "running" ||
+    cliRun?.state === "verifying";
   const canOverrideWorker =
     !reverse &&
     !task.archived &&
@@ -936,9 +939,21 @@ export function TaskDetail({
   const resultSection = task.latest_result ? (
     <div className="flex flex-col gap-3 rounded-[10px] border border-border bg-card/45 p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-medium text-foreground">
-          {t("交付结果")}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-foreground">
+            {t("交付结果")}
+          </span>
+          {task.status === "completed" && task.result_ack_required ? (
+            <Badge
+              variant={task.result_acked_at ? "secondary" : "outline"}
+              className="px-1.5 py-0 text-[10px]"
+            >
+              {task.result_acked_at
+                ? t("{0} 已签收结果", museLabel)
+                : t("等待 {0} 签收结果", museLabel)}
+            </Badge>
+          ) : null}
+        </div>
         {resultGitHeader ? (
           <span className="truncate font-mono text-[11px] text-muted-foreground">
             {resultGitHeader}
@@ -1494,7 +1509,10 @@ export function TaskDetail({
       );
     }
     if (task.status === "queued" && !reverse) {
-      const cliActive = cliRun?.state === "starting" || cliRun?.state === "running";
+      const cliActive =
+        cliRun?.state === "starting" ||
+        cliRun?.state === "running" ||
+        cliRun?.state === "verifying";
       const activeToolLabel = cliRun ? cliToolMeta(cliRun.tool).label : "";
       const primaryCliTool = effectiveTarget
         ? effectiveTargetManaged
@@ -1517,11 +1535,14 @@ export function TaskDetail({
         ) : null;
 
       if (cliActive && onStopCliRun) {
+        const isVerifying = cliRun?.state === "verifying";
         return (
           <div className={stickyRowClass}>
             <span className="inline-flex items-center gap-1.5 text-xs text-link-accent">
               <RefreshCw className="size-3.5 shrink-0 animate-spin" />
-              {t("正在由 {0} 自动接手并执行…", activeToolLabel)}
+              {isVerifying
+                ? t("{0} 已正常退出，正在核验交付结果…", activeToolLabel)
+                : t("正在由 {0} 自动接手并执行…", activeToolLabel)}
             </span>
             <Button
               size="sm"
@@ -1751,33 +1772,41 @@ export function TaskDetail({
       );
     }
     if (task.status === "awaiting_review") {
+      const userOnlyAcceptance = task.effective_acceptance_mode === "user";
       return (
-        <div className={isCanvas ? "flex flex-col gap-2" : "flex flex-col gap-2 sm:flex-row sm:items-center"}>
-          <Input
-            value={replyText}
-            onChange={(e) => onReplyTextChange(e.target.value)}
-            placeholder={t("验收意见（打回返工时必填）")}
-            className={cn("flex-1 text-xs", isCanvas ? "h-7" : "h-8")}
-          />
-          <div className="flex shrink-0 items-center gap-2">
-            <Button
-              size="sm"
-              variant="warning"
-              className={stickyBtnClass}
-              disabled={busy || !replyText.trim()}
-              onClick={() => onReply(task.task_id, "request_revision", replyText)}
-            >
-              {t("打回返工")}
-            </Button>
-            <Button
-              size="sm"
-              className={stickyBtnClass}
-              disabled={busy}
-              onClick={() => onReply(task.task_id, "accept", replyText)}
-            >
-              <CheckCircle2 data-icon="inline-start" className="size-3.5" />
-              {t("验收通过")}
-            </Button>
+        <div className="flex flex-col gap-1.5">
+          {userOnlyAcceptance ? (
+            <span className="text-[11px] text-muted-foreground">
+              {t("此空间要求桌面人工验收")}
+            </span>
+          ) : null}
+          <div className={isCanvas ? "flex flex-col gap-2" : "flex flex-col gap-2 sm:flex-row sm:items-center"}>
+            <Input
+              value={replyText}
+              onChange={(e) => onReplyTextChange(e.target.value)}
+              placeholder={t("验收意见（打回返工时必填）")}
+              className={cn("flex-1 text-xs", isCanvas ? "h-7" : "h-8")}
+            />
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                size="sm"
+                variant="warning"
+                className={stickyBtnClass}
+                disabled={busy || !replyText.trim()}
+                onClick={() => onReply(task.task_id, "request_revision", replyText)}
+              >
+                {t("打回返工")}
+              </Button>
+              <Button
+                size="sm"
+                className={stickyBtnClass}
+                disabled={busy}
+                onClick={() => onReply(task.task_id, "accept", replyText)}
+              >
+                <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+                {t("验收通过")}
+              </Button>
+            </div>
           </div>
         </div>
       );
@@ -2021,6 +2050,16 @@ export function TaskDetail({
         </div>
       ) : null}
 
+      {cliRun?.state === "verifying" ? (
+        <div className="flex items-center gap-2 rounded-[10px] border border-border bg-card p-3 text-xs text-muted-foreground">
+          <RefreshCw className="size-3.5 shrink-0 animate-spin text-link-accent" />
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span className="font-medium text-foreground">{t("核验中")}</span>
+            <span>{t("本地执行进程已正常退出，正在核验最终交付记录是否落盘。")}</span>
+          </div>
+        </div>
+      ) : null}
+
       {cliRun?.state === "failed" && (task.cli_interrupted || showLaunchError) ? (
         <div className="flex flex-col gap-1.5 rounded-[10px] border border-status-error/40 bg-status-error/10 p-3 text-xs text-status-error">
           <span className="inline-flex items-center gap-1.5 font-medium">
@@ -2060,6 +2099,7 @@ export function TaskDetail({
           const managedCliHandled =
             cliRun?.state === "starting" ||
             cliRun?.state === "running" ||
+            cliRun?.state === "verifying" ||
             cliRun?.state === "stopped";
           const previousWorker = task.previous_attempt.worker?.worker_id;
           const previousCliExited = previousWorker && launches.some(

@@ -1108,6 +1108,7 @@ fn infer_client_from_user_agent(headers: &HeaderMap) -> Option<String> {
         ("cursor", "Cursor"),
         ("codebuddy", "CodeBuddy"),
         ("workbuddy", "WorkBuddy"),
+        ("deepseekharness", "DeepSeek Harness"),
         ("commandcode", "CommandCode"),
         ("opencode", "OpenCode"),
         ("openclaw", "OpenClaw"),
@@ -1125,6 +1126,7 @@ fn infer_client_from_user_agent(headers: &HeaderMap) -> Option<String> {
     for (token, label) in [
         ("zcode", "ZCode"),
         ("cline", "Cline"),
+        ("dsh", "DeepSeek Harness"),
         ("omp", "OMP"),
         ("pi", "Pi"),
     ] {

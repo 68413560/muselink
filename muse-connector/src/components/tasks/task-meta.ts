@@ -221,6 +221,12 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("提交执行结果");
     case "accepted":
       return t("验收通过");
+    case "auto_accepted":
+      return t("自动验收通过");
+    case "auto_accept_fallback":
+      return t("已回退人工验收");
+    case "result_acked":
+      return t("Muse 已签收结果");
     case "revision_requested":
       return t("要求返工修改");
     case "escalated_to_user":
@@ -289,6 +295,7 @@ export function formatEventActor(t: Translate, actor: string): string {
   if (actor.startsWith("remote:") || actor.startsWith("remote_web:")) return t("远程审批台");
   if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
   if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
+  if (actor === "policy:auto_accept_when_clean") return t("自动验收策略");
   if (actor.startsWith("system:")) return t("系统");
   return actor;
 }
@@ -309,6 +316,12 @@ export function formatEventDetail(
       return "Codex";
     case "antigravity":
       return "Antigravity";
+    case "workbuddy":
+      return "WorkBuddy";
+    case "codebuddy":
+      return "CodeBuddy";
+    case "dsh":
+      return "DeepSeek Harness";
     case "completed":
       return t("已完成");
     case "failed":
@@ -329,6 +342,22 @@ export function formatEventDetail(
     case "awaiting local or remote approval before delivery to Muse":
       return t("等待本地或远程确认后送达 Muse");
     default: {
+      const reasonMap: Record<string, string> = {
+        git_unavailable: t("未检测到可用 Git 仓库"),
+        evidence_incomplete: t("Git 证据采集不完整"),
+        drift_warnings_present: t("存在代码漂移警告"),
+        sensitive_paths_touched: t("触及敏感路径"),
+        out_of_scope_paths_touched: t("改动超出约定范围"),
+        unverified_items_present: t("存在待验证项"),
+        checklist_not_passed: t("自检清单存在未通过项"),
+        irreversible_side_effects: t("存在不可逆副作用"),
+      };
+      if (trimmed && trimmed.split(",").every((part) => part.trim() in reasonMap)) {
+        return trimmed
+          .split(",")
+          .map((part) => reasonMap[part.trim()])
+          .join(" · ");
+      }
       const handoffLimit = /^max handoffs \((\d+)\) reached; escalated to user$/i.exec(trimmed);
       if (handoffLimit) {
         return t("任务已达到最大交接次数上限（{0} 次），已暂停自动转手，请确认是否继续或人工介入。", handoffLimit[1]);

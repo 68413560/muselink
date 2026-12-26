@@ -52,7 +52,16 @@
       tmOverwriteHint: "其中 {0} 个 Muse 已有授权，确认后将按本次设置更新。",
       tmCustomDaysBtn: "自定义天数",
       tmDaysUnit: "天（1–7，上限 7 天）",
+      tmDaysUnitFull: "天（1–3，上限 72 小时）",
       tmLongDaysConfirmLabel: "超过 24 小时的沙箱免审批需二次确认：请输入天数数字「{0}」",
+      tmLongFullDaysConfirmLabel: "超过 24 小时的完全放行需二次确认：请输入天数数字「{0}」",
+      tmExposurePublicTitle: "当前连接暴露面：公网 HTTPS",
+      tmExposurePublicDesc: "完全放行将在公网可达通道下开放无沙箱远程命令执行。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。",
+      tmExposureTailnetTitle: "当前连接暴露面：Tailnet 内网",
+      tmExposureTailnetDesc: "当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备风险依然存在；授权仅存内存（重启或暂停即清空）。",
+      tmExposureLocalTitle: "当前连接暴露面：本机连接",
+      tmExposureLocalDesc: "授权仅存内存（重启或暂停即清空），开启后命令将跳过写受限沙箱与高风险确认。",
+      tmPinMissingExtendedFull: "远程开启超过 24 小时的完全放行前，请先在目标电脑的 MuseLink「权限 → 远程审批」中设置高风险确认密码。",
       rmTitle: "收回限时免审批",
       rmLead: "勾选要收回免审批权限的 Muse；正在运行的命令可按需一并中止。",
       rmListLabel: "活跃的限时免审批",
@@ -144,6 +153,11 @@
       errPinInvalid: "高风险确认密码不正确。",
       errPinLocked: "密码连续错误过多，已临时锁定 5 分钟。",
       errSaveFailed: "本机保存失败，会话仍有效，请重试。",
+      errTaskNotFound: "该协作任务不存在或已被移除。",
+      errTaskNotAwaitingApproval: "该协作任务已不在待确认状态（可能已在其他设备处理）。",
+      errTaskBeingDeleted: "该协作任务正在移除，请稍后刷新。",
+      errTaskApprovalExpired: "该协作任务确认已超时失效。",
+      errAgentTasksUnavailable: "目标电脑未开启本机 Agent 协作功能。",
       errGeneric: "操作失败：",
       toastApproved: "已处理审批决定。",
       rmRevoked: "已收回 {0} 项授权",
@@ -274,7 +288,16 @@
       tmOverwriteHint: "{0} selected Muse(s) already have active grants and will be updated.",
       tmCustomDaysBtn: "Custom Days",
       tmDaysUnit: "days (1–7 max)",
+      tmDaysUnitFull: "days (1–3, max 72 hours)",
       tmLongDaysConfirmLabel: "Sandbox auto-approve over 24h requires confirmation: type \"{0}\"",
+      tmLongFullDaysConfirmLabel: "Full auto-approve over 24h requires confirmation: type \"{0}\"",
+      tmExposurePublicTitle: "Current exposure: Public HTTPS",
+      tmExposurePublicDesc: "Full auto-approve enables unsandboxed remote command execution over a public endpoint. Grants remain memory-only (cleared on restart or pause); avoid leaving them unattended.",
+      tmExposureTailnetTitle: "Current exposure: Tailnet Private",
+      tmExposureTailnetDesc: "Reachable only within your Tailnet, though prompt-injection and peer-device risks still apply. Grants remain memory-only (cleared on restart or pause).",
+      tmExposureLocalTitle: "Current exposure: Local",
+      tmExposureLocalDesc: "Grants remain memory-only (cleared on restart or pause) and bypass the write-restricted sandbox and high-risk prompts.",
+      tmPinMissingExtendedFull: "Set a high-risk confirmation password in MuseLink (Permissions → Remote Approval) on the target PC before enabling remote Full auto-approve beyond 24 hours.",
       rmTitle: "Revoke Timed Auto-Approve",
       rmLead: "Select the Muse tokens to revoke. Running commands can optionally be aborted together.",
       rmListLabel: "Active Timed Grants",
@@ -366,6 +389,11 @@
       errPinInvalid: "Incorrect confirmation password.",
       errPinLocked: "Too many invalid password attempts. Locked for 5 minutes.",
       errSaveFailed: "Could not save changes on the host; session is still active. Please retry.",
+      errTaskNotFound: "This collaboration task was not found or has been removed.",
+      errTaskNotAwaitingApproval: "This task is no longer awaiting approval (it may have been handled on another device).",
+      errTaskBeingDeleted: "This task is being removed. Refresh in a moment.",
+      errTaskApprovalExpired: "This task approval request has expired.",
+      errAgentTasksUnavailable: "Local Agent collaboration is turned off on the target PC.",
       errGeneric: "Action failed: ",
       toastApproved: "Approval decision submitted.",
       rmRevoked: "Grants revoked: {0}",
@@ -496,7 +524,16 @@
       tmOverwriteHint: "選択中の {0} 件は既に有効で、この設定で更新されます。",
       tmCustomDaysBtn: "日数指定",
       tmDaysUnit: "日（1–7、上限 7 日）",
+      tmDaysUnitFull: "日（1–3、上限 72 時間）",
       tmLongDaysConfirmLabel: "24 時間を超えるサンドボックス自動承認は追加確認が必要です：日数「{0}」を入力してください",
+      tmLongFullDaysConfirmLabel: "24 時間を超える完全自動承認は追加確認が必要です：日数「{0}」を入力してください",
+      tmExposurePublicTitle: "現在の公開範囲：パブリック HTTPS",
+      tmExposurePublicDesc: "完全自動承認は、公開エンドポイント経由でサンドボックス外のコマンド実行を許可します。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureTailnetTitle: "現在の公開範囲：Tailnet 内網",
+      tmExposureTailnetDesc: "同一 Tailnet 内のみ到達可能ですが、プロンプトインジェクションや同一網端末のリスクは残ります。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureLocalTitle: "現在の公開範囲：ローカル接続",
+      tmExposureLocalDesc: "許可はメモリのみ（再起動・一時停止で消去）で、書き込み制限サンドボックスと高リスク確認をスキップします。",
+      tmPinMissingExtendedFull: "24 時間を超えるリモート完全自動承認を有効にする前に、対象 PC の MuseLink「権限 → リモート承認」で高リスク確認パスワードを設定してください。",
       rmTitle: "期限付き自動承認を取り消す",
       rmLead: "自動承認を取り消す Muse を選択してください。実行中のコマンドもまとめて中断できます。",
       rmListLabel: "有効な期限付き自動承認",
@@ -588,6 +625,11 @@
       errPinInvalid: "確認パスワードが正しくありません。",
       errPinLocked: "パスワード誤入力が多すぎるため 5 分間ロックされました。",
       errSaveFailed: "ホスト側で保存できなかったためセッションは有効なままです。再試行してください。",
+      errTaskNotFound: "この連携タスクは見つからないか、既に削除されています。",
+      errTaskNotAwaitingApproval: "この連携タスクは既に確認待ちではありません（別端末で処理済みの可能性があります）。",
+      errTaskBeingDeleted: "この連携タスクは削除処理中です。少し待って更新してください。",
+      errTaskApprovalExpired: "この連携タスクの確認期限が切れました。",
+      errAgentTasksUnavailable: "対象 PC でローカル Agent 連携が無効になっています。",
       errGeneric: "操作に失敗しました：",
       toastApproved: "承認結果を送信しました。",
       rmRevoked: "許可を {0} 件取り消しました",
@@ -718,7 +760,16 @@
       tmOverwriteHint: "선택한 항목 중 {0}개는 이미 활성 상태이며 이번 설정으로 갱신됩니다.",
       tmCustomDaysBtn: "직접 입력(일)",
       tmDaysUnit: "일 (1–7, 최대 7일)",
+      tmDaysUnitFull: "일 (1–3, 최대 72시간)",
       tmLongDaysConfirmLabel: "24시간 초과 샌드박스 자동 승인은 추가 확인이 필요합니다: 일수 숫자 \"{0}\" 입력",
+      tmLongFullDaysConfirmLabel: "24시간 초과 전체 허용은 추가 확인이 필요합니다: 일수 숫자 \"{0}\" 입력",
+      tmExposurePublicTitle: "현재 노출 범위: 공용 HTTPS",
+      tmExposurePublicDesc: "전체 허용은 공용 엔드포인트에서 샌드박스 없는 원격 명령 실행을 허용합니다. 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
+      tmExposureTailnetTitle: "현재 노출 범위: Tailnet 사설망",
+      tmExposureTailnetDesc: "같은 Tailnet 내 기기에서만 접근 가능하지만 프롬프트 인젝션 및 동일 망 위험은 여전히 존재합니다. 권한은 메모리에만 유지됩니다.",
+      tmExposureLocalTitle: "현재 노출 범위: 로컬 연결",
+      tmExposureLocalDesc: "권한은 메모리에만 유지(재시작/일시 중지 시 초기화)되며 쓰기 제한 샌드박스와 고위험 확인을 건너뜁니다.",
+      tmPinMissingExtendedFull: "24시간을 초과하는 원격 전체 허용을 켜기 전에 대상 PC의 MuseLink「권한 → 원격 승인」에서 고위험 확인 비밀번호를 먼저 설정해 주세요.",
       rmTitle: "시간 제한 자동 승인 회수",
       rmLead: "자동 승인을 회수할 Muse를 선택하세요. 실행 중인 명령도 함께 중단할 수 있습니다.",
       rmListLabel: "활성 시간 제한 자동 승인",
@@ -810,6 +861,11 @@
       errPinInvalid: "확인 비밀번호가 올바르지 않습니다.",
       errPinLocked: "비밀번호 오류 횟수 초과로 5분간 잠겼습니다.",
       errSaveFailed: "호스트에 저장하지 못해 세션이 유지되고 있습니다. 다시 시도하세요.",
+      errTaskNotFound: "해당 협업 작업을 찾을 수 없거나 이미 삭제되었습니다.",
+      errTaskNotAwaitingApproval: "해당 협업 작업은 더 이상 확인 대기 상태가 아닙니다(다른 기기에서 처리되었을 수 있습니다).",
+      errTaskBeingDeleted: "해당 협업 작업을 삭제하는 중입니다. 잠시 후 새로고침하세요.",
+      errTaskApprovalExpired: "해당 협업 작업의 확인 요청이 만료되었습니다.",
+      errAgentTasksUnavailable: "대상 PC에서 로컬 Agent 협업 기능이 꺼져 있습니다.",
       errGeneric: "작업 실패: ",
       toastApproved: "승인 결정을 전송했습니다.",
       rmRevoked: "권한 {0}개 회수",
@@ -1179,13 +1235,31 @@
       case "device_limit":
         return d.errDeviceLimit;
       case "pin_required":
-        return d.errPinRequired;
+        return !(appState && appState.has_pin) && modalTier === "full" && getSelectedDurationSec() > 24 * 3600
+          ? d.tmPinMissingExtendedFull
+          : d.errPinRequired;
       case "pin_invalid":
         return d.errPinInvalid;
       case "pin_locked":
         return d.errPinLocked;
       case "save_failed":
         return d.errSaveFailed;
+      case "task_not_found":
+      case "task not found":
+        return d.errTaskNotFound;
+      case "task_not_awaiting_approval":
+      case "task is not awaiting approval":
+        return d.errTaskNotAwaitingApproval;
+      case "task_being_deleted":
+      case "task is being deleted":
+      case "task is already being deleted":
+        return d.errTaskBeingDeleted;
+      case "task_approval_expired":
+      case "approval expired":
+      case "task approval expired":
+        return d.errTaskApprovalExpired;
+      case "agent_tasks_unavailable":
+        return d.errAgentTasksUnavailable;
       default:
         return `${d.errGeneric}${code || "unknown"}`;
     }
@@ -1405,6 +1479,12 @@
         return "Antigravity";
       case "cursor":
         return "Cursor";
+      case "workbuddy":
+        return "WorkBuddy";
+      case "codebuddy":
+        return "CodeBuddy";
+      case "dsh":
+        return "DeepSeek Harness";
       case "omp":
         return "omp";
       case "opencode":
@@ -2745,14 +2825,17 @@
   function getSelectedDurationSec() {
     if (modalPreset !== "custom" && modalPreset !== "custom_days") return Number(modalPreset);
     const days = modalPreset === "custom_days";
+    const maxDays = modalTier === "full" ? 3 : 7;
     const raw = $(days ? "tm-days-input" : "tm-hours-input").value;
-    if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > (days ? 7 : 24) ||
-        (days && modalTier !== "sandbox")) return 0;
+    if (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > (days ? maxDays : 24)) return 0;
     return Number(raw) * (days ? 86400 : 3600);
   }
 
   function getLongConfirmExpected() {
     const durSec = getSelectedDurationSec();
+    if (modalTier === "full" && durSec > 24 * 3600) {
+      return { required: true, kind: "full_days", expected: String(Math.round(durSec / 86400)) };
+    }
     if (modalTier === "full" && durSec > 4 * 3600) {
       return { required: true, kind: "hours", expected: String(Math.round(durSec / 3600)) };
     }
@@ -2917,9 +3000,6 @@
   function updateModalCopy(fromPoll) {
     const d = t();
     const isFull = modalTier === "full";
-    if (isFull && modalPreset === "custom_days") {
-      modalPreset = "1800";
-    }
     const selectedIds = getSelectedGrantTokenIds();
     if (isFull && selectedIds.length > 1) selectedIds.length = 0;
     modalSelectedTokens = new Set(selectedIds);
@@ -2970,9 +3050,10 @@
     $("tm-preset-3600").textContent = d.tmPreset60;
     $("tm-custom-btn").textContent = d.tmCustomBtn;
     $("tm-custom-days-btn").textContent = d.tmCustomDaysBtn;
-    $("tm-custom-days-btn").classList.toggle("hidden", isFull);
+    $("tm-custom-days-btn").classList.remove("hidden");
     $("tm-hours-unit").textContent = d.tmHoursUnit;
-    $("tm-days-unit").textContent = d.tmDaysUnit;
+    $("tm-days-input").max = isFull ? "3" : "7";
+    $("tm-days-unit").textContent = isFull ? d.tmDaysUnitFull : d.tmDaysUnit;
     $("tm-cap1-title").textContent = isFull ? d.tmCap1TitleFull : d.tmCap1TitleSandbox;
     $("tm-cap1-desc").textContent = isFull ? d.tmCap1DescFull : d.tmCap1DescSandbox;
     $("tm-cap2-title").textContent = isFull ? d.tmCap2TitleFull : d.tmCap2TitleSandbox;
@@ -2995,16 +3076,42 @@
     $("tm-tier-full").className = `seg-btn ${isFull ? "active" : ""}`;
 
     $("tm-custom-wrap").classList.toggle("hidden", modalPreset !== "custom");
-    $("tm-custom-days-wrap").classList.toggle("hidden", isFull || modalPreset !== "custom_days");
+    $("tm-custom-days-wrap").classList.toggle("hidden", modalPreset !== "custom_days");
+
+    const exposureCallout = $("tm-exposure-callout");
+    exposureCallout.classList.toggle("hidden", !isFull);
+    if (isFull) {
+      const exposure = (appState && appState.exposure) || "public";
+      const isPublic = exposure === "public";
+      exposureCallout.className = `exposure-callout ${isPublic ? "exposure-callout-public" : "exposure-callout-tailnet"}`;
+      $("tm-exposure-title").textContent = exposure === "public"
+        ? d.tmExposurePublicTitle
+        : exposure === "tailnet"
+          ? d.tmExposureTailnetTitle
+          : d.tmExposureLocalTitle;
+      $("tm-exposure-desc").textContent = exposure === "public"
+        ? d.tmExposurePublicDesc
+        : exposure === "tailnet"
+          ? d.tmExposureTailnetDesc
+          : d.tmExposureLocalDesc;
+    }
 
     const durSec = getSelectedDurationSec();
     const longConfirm = getLongConfirmExpected();
     $("tm-long-confirm-field").classList.toggle("hidden", !longConfirm.required);
     if (longConfirm.required) {
-      const tpl = longConfirm.kind === "days" ? d.tmLongDaysConfirmLabel : d.tmLongConfirmLabel;
+      const tpl = longConfirm.kind === "full_days"
+        ? d.tmLongFullDaysConfirmLabel
+        : longConfirm.kind === "days"
+          ? d.tmLongDaysConfirmLabel
+          : d.tmLongConfirmLabel;
       $("tm-long-confirm-label").textContent = tpl.replace("{0}", longConfirm.expected);
       $("tm-long-confirm-input").placeholder = d.tmLongConfirmPlaceholder.replace("{0}", longConfirm.expected);
     }
+    const mandatoryPinMissing = isFull && durSec > 24 * 3600 && !(appState && appState.has_pin);
+    const pinMissingNotice = $("tm-pin-missing-notice");
+    pinMissingNotice.classList.toggle("hidden", !mandatoryPinMissing);
+    pinMissingNotice.textContent = mandatoryPinMissing ? d.tmPinMissingExtendedFull : "";
     const needsPin = Boolean(appState && appState.has_pin && (isFull || durSec > 24 * 3600));
     $("tm-pin-field").classList.toggle("hidden", !needsPin);
 
@@ -3020,7 +3127,13 @@
   function startModalCountdownIfNeeded() {
     clearInterval(modalCountdownTimer);
     const durSec = getSelectedDurationSec();
-    modalCountdownLeft = modalTier === "full" || durSec > 24 * 3600 ? 5 : durSec > 3600 ? 3 : 0;
+    modalCountdownLeft = modalTier === "full" && durSec > 24 * 3600
+      ? 8
+      : modalTier === "full" || durSec > 24 * 3600
+        ? 5
+        : durSec > 3600
+          ? 3
+          : 0;
     updateModalConfirmState();
     if (modalCountdownLeft > 0) {
       modalCountdownTimer = setInterval(() => {
@@ -3039,8 +3152,9 @@
     const durSec = getSelectedDurationSec();
     const longConfirm = getLongConfirmExpected();
     const longConfirmOk = !longConfirm.required || $("tm-long-confirm-input").value.trim() === longConfirm.expected;
+    const mandatoryPinMissing = isFull && durSec > 24 * 3600 && !(appState && appState.has_pin);
     const needsPin = Boolean(appState && appState.has_pin && (isFull || durSec > 24 * 3600));
-    const pinOk = !needsPin || $("tm-pin-input").value.trim().length > 0;
+    const pinOk = !mandatoryPinMissing && (!needsPin || $("tm-pin-input").value.trim().length > 0);
     const btn = $("tm-confirm-btn");
     btn.className = `btn ${isFull ? "btn-danger-confirm" : "btn-warn-confirm"}`;
     const isCustom = modalPreset === "custom" || modalPreset === "custom_days";
@@ -3469,8 +3583,8 @@
     const btn = e.target.closest("[data-tier]");
     if (!btn || btn.dataset.tier === modalTier) return;
     modalTier = btn.dataset.tier;
-    if (modalTier === "full" && modalPreset === "custom_days") {
-      modalPreset = "1800";
+    if (modalTier === "full" && modalPreset === "custom_days" && Number($("tm-days-input").value) > 3) {
+      $("tm-days-input").value = "3";
     }
     updateModalCopy();
   });
@@ -3479,6 +3593,9 @@
     const btn = e.target.closest("[data-sec]");
     if (!btn || btn.dataset.sec === modalPreset) return;
     modalPreset = btn.dataset.sec;
+    if (modalTier === "full" && modalPreset === "custom_days" && Number($("tm-days-input").value) > 3) {
+      $("tm-days-input").value = "3";
+    }
     updateModalCopy();
   });
 

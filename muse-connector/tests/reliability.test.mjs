@@ -2263,3 +2263,131 @@ test("remote approval console renders effective_target_worker route on pending c
   });
   await page.locator("#task-pending-list").getByText("Muse Work → Cursor").waitFor();
 });
+
+test("P2-01: remote approval console localizes collaboration task errors across all four languages", async t => {
+  const cases = [
+    ["zh-CN", "task_not_awaiting_approval", "不在待确认状态"],
+    ["zh-CN", "task is not awaiting approval", "不在待确认状态"],
+    ["zh-CN", "task_not_found", "不存在"],
+    ["zh-CN", "task_being_deleted", "正在移除"],
+    ["zh-CN", "task_approval_expired", "超时失效"],
+    ["zh-CN", "agent_tasks_unavailable", "未开启本机 Agent 协作"],
+    ["en", "task_not_awaiting_approval", "no longer awaiting approval"],
+    ["ja", "task_not_awaiting_approval", "確認待ちではありません"],
+    ["ko", "task_not_awaiting_approval", "확인 대기 상태가 아닙니다"],
+  ];
+  for (const [locale, errorCode, expected] of cases) {
+    const {page} = await setup(t, true, {
+      language: locale,
+      has_pin: false,
+      pending_approvals: [],
+      pending_task_approvals: [
+        {
+          task_id: `tsk_err_${locale}_${errorCode}`,
+          space_id: "default",
+          token_id: "tok_1",
+          token_label: "Muse",
+          title: "Error localization test",
+          goal: "Trigger localized error toast",
+          root: "work",
+          cwd: "repo",
+          spec_hash: "sha256-err",
+          workspace_mode: "managed_worktree",
+          require_plan_review: true,
+          acceptance_count: 1,
+          out_of_scope_count: 1,
+          created_at: "2026-12-26T00:00:00Z",
+          expires_in_sec: 300,
+        },
+      ],
+    });
+    await page.evaluate((code) => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.includes("/task-approvals/") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: code }, { status: 409 }));
+        }
+        return original(path, options);
+      };
+    }, errorCode);
+    await page.locator(`#task-pending-list button`).first().click();
+    await page.locator("#toast").waitFor({ state: "visible" });
+    const toast = await page.locator("#toast").textContent();
+    assert.ok(toast && toast.includes(expected), `[${locale}/${errorCode}] expected "${expected}", got "${toast}"`);
+    assert.ok(!toast.includes(errorCode), `[${locale}/${errorCode}] leaked raw code "${errorCode}"`);
+    await page.close();
+  }
+});
+
+test("Issue #74: remote Full tier allows 1-3 days with exposure callout and blocks >24h without PIN", async t => {
+  const {page} = await setup(t, true, { exposure: "public", has_pin: false });
+  await page.locator("#timed-switch").click();
+  await page.locator("#tm-tier-full").click();
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("公网 HTTPS"));
+  await page.locator("#tm-custom-days-btn").click();
+  const daysInput = page.locator("#tm-days-input");
+  await daysInput.fill("4");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+  await daysInput.fill("3");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
+  await page.locator("#tm-long-confirm-input").fill("3");
+  await page.locator("#tm-ack-checkbox").check();
+  await page.locator("#tm-pin-missing-notice").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+});
+
+test("Issue #74: desktop Full tier allows 1-3 days with exposure callout and rejects 4 days", async t => {
+  const {page} = await setup(t, false, {
+    desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example" } },
+  });
+  await page.locator("#auto-exec-switch").click();
+  await page.getByRole("button", { name: "完全放行", exact: true }).click();
+  await page.locator('[data-slot="exposure-callout"]').waitFor({ state: "visible" });
+  assert.ok((await page.locator('[data-slot="exposure-callout"]').textContent()).includes("Cloudflare"));
+  await page.getByRole("button", { name: "自定义天数", exact: true }).click();
+  const daysInput = page.getByRole("spinbutton", { name: /天/ });
+  await daysInput.fill("4");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await daysInput.fill("3");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
+  assert.ok((await page.locator("#long-duration-label").textContent()).includes("24 小时"));
+});
+
+test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {
+  const {page} = await setup(t, true, {
+    has_pin: false,
+    pending_approvals: [],
+    pending_task_approvals: [
+      ["workbuddy", "WorkBuddy"],
+      ["codebuddy", "CodeBuddy"],
+      ["dsh", "DeepSeek Harness"],
+    ].map(([worker, _label], idx) => ({
+      task_id: `tsk_i75_${idx}`,
+      space_id: "default",
+      token_id: "tok_1",
+      token_label: "Muse",
+      target_worker: worker,
+      effective_target_worker: worker,
+      routing_generation: 0,
+      direction: "muse_to_agent",
+      from: {kind: "muse", token_id: "tok_1", label: "Muse"},
+      to: {kind: "agent"},
+      title: `Route ${worker}`,
+      goal: "Check label",
+      root: "work",
+      cwd: "repo",
+      spec_hash: "sha256-i75",
+      workspace_mode: "managed_worktree",
+      require_plan_review: true,
+      acceptance_count: 1,
+      out_of_scope_count: 1,
+      created_at: "2026-12-26T00:00:00Z",
+      expires_in_sec: 300,
+    })),
+  });
+  for (const label of ["WorkBuddy", "CodeBuddy", "DeepSeek Harness"]) {
+    await page.locator("#task-pending-list").getByText(`Muse → ${label}`).waitFor();
+  }
+});
