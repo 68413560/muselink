@@ -6,9 +6,9 @@ pub(crate) mod trash;
 
 pub use model::{
     AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView, AgentTaskSubmitRequest,
-    AgentTasksSnapshot, ChecklistItem, ContextPointer, FailedAttempt, HandoffFilePreview,
-    PurgeArchivedOutcome, SideEffectRecord, TaskDeleteOutcome, TaskDetailView, TaskFileDiff,
-    TaskSpace, VerificationRun, WorkerIdentity, WorkspaceMode,
+    AgentTasksSnapshot, BatchAcceptOutcome, ChecklistItem, ContextPointer, FailedAttempt,
+    HandoffFilePreview, PurgeArchivedOutcome, SideEffectRecord, SpacePolicy, TaskDeleteOutcome,
+    TaskDetailView, TaskFileDiff, TaskSpace, VerificationRun, WorkerIdentity, WorkspaceMode,
 };
 pub use runtime::{
     AgentTaskRuntime, MAX_TASK_WAIT_MS, PlanSubmitInput, QueuedAutoDispatchCandidate,

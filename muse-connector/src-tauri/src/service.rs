@@ -4,8 +4,8 @@ use crate::core::{
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
     agent_tasks::{
         AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskStatusView, AgentTasksSnapshot,
-        PurgeArchivedOutcome, QueuedAutoDispatchCandidate, TaskAuditSink, TaskDeleteOutcome,
-        TaskDetailView, TaskSpace, WorkspaceMode,
+        BatchAcceptOutcome, PurgeArchivedOutcome, QueuedAutoDispatchCandidate, SpacePolicy,
+        TaskAuditSink, TaskDeleteOutcome, TaskDetailView, TaskSpace, WorkspaceMode,
     },
     agent_tokens::{
         AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
@@ -3682,7 +3682,7 @@ impl ServiceController {
     fn reconcile_terminal_cli_runs(&self) {
         for task_id in self.cli_runner.active_task_ids() {
             if self.agent_tasks.is_task_terminal(&task_id) {
-                self.cli_runner.stop_run(&task_id);
+                self.cli_runner.stop_terminal_run(&task_id);
             }
         }
     }
@@ -4131,6 +4131,34 @@ impl ServiceController {
             .map_err(|e| e.message().to_owned())?;
         self.status.send_modify(|_| {});
         Ok(space)
+    }
+
+    pub fn set_task_space_policy(
+        &self,
+        space_id: &str,
+        policy: Option<SpacePolicy>,
+    ) -> Result<TaskSpace, String> {
+        let space = self
+            .agent_tasks
+            .set_space_policy(space_id, policy)
+            .map_err(|e| e.to_string())?;
+        self.status.send_modify(|_| {});
+        Ok(space)
+    }
+
+    pub fn batch_accept_agent_tasks(
+        &self,
+        task_ids: &[String],
+        note: Option<&str>,
+    ) -> Result<BatchAcceptOutcome, String> {
+        let outcome = self
+            .agent_tasks
+            .batch_accept_tasks(task_ids, "desktop:local", note)
+            .map_err(|e| e.to_string())?;
+        if !outcome.accepted_ids.is_empty() {
+            self.status.send_modify(|_| {});
+        }
+        Ok(outcome)
     }
 
     pub fn rename_task_space(
@@ -4761,7 +4789,10 @@ impl ServiceController {
     }
 
     pub fn set_remote_approval_pin(&self, pin: &str) -> Result<(), String> {
-        self.remote_approval.set_pin(pin)?;
+        {
+            let _gate = self.exec.remote_pin_gate.lock().unwrap();
+            self.remote_approval.set_pin(pin)?;
+        }
         self.logs.runtime_entry(
             "info",
             &msg(
@@ -4775,7 +4806,10 @@ impl ServiceController {
     }
 
     pub fn clear_remote_approval_pin(&self) -> Result<(), String> {
-        self.remote_approval.clear_pin()?;
+        {
+            let _gate = self.exec.remote_pin_gate.lock().unwrap();
+            self.remote_approval.clear_pin()?;
+        }
         self.logs.runtime_entry(
             "info",
             &msg(
@@ -8979,10 +9013,10 @@ mod tests {
             .unwrap();
         let origin = format!("http://127.0.0.1:{port}");
 
-        // Reject duration > 24h
+        // Reject duration > 72h
         assert!(
             controller
-                .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Full, 24 * 3600 + 1)
+                .grant_timed_auto_approve(&tok.token.id, TimedGrantTier::Full, 72 * 3600 + 1)
                 .is_err()
         );
 
@@ -9205,7 +9239,7 @@ mod tests {
                 .grant_timed_auto_approve_batch(
                     &[tok_a.token.id.clone()],
                     TimedGrantTier::Full,
-                    24 * 3600 + 1,
+                    72 * 3600 + 1,
                 )
                 .is_err()
         );
@@ -13032,6 +13066,276 @@ mod tests {
         assert!(Instant::now() >= until);
         assert_eq!(ctrl.agent_tasks.executions(&agy)[0].tool, Antigravity);
         assert_eq!(ctrl.cli_runner.active_task_ids(), [agy]);
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn v075_space_target_respects_global_dispatch_allow_list() {
+        use crate::core::cli_runner::TargetWorker;
+        let (ctrl, p) = p2_controller().await;
+        let policy = |target| {
+            Some(SpacePolicy {
+                default_worker: Some(target),
+                ..Default::default()
+            })
+        };
+        ctrl.set_task_space_policy("default", policy(TargetWorker::Claude))
+            .unwrap();
+        let blocked = p2_queue(&ctrl, &p, None, false);
+        ctrl.set_task_space_policy("default", policy(TargetWorker::Codex))
+            .unwrap();
+        let allowed = p2_queue(&ctrl, &p, None, false);
+        ctrl.set_task_space_policy("default", None).unwrap();
+        let fallback = p2_queue(&ctrl, &p, None, false);
+        ctrl.set_agent_task_allowed_auto_tools(vec![LocalCliTool::Codex])
+            .unwrap();
+        ctrl.schedule_auto_cli_dispatch();
+        assert_eq!(ctrl.cli_runner.active_and_reserved_count(), 0);
+        ctrl.set_agent_task_cli_settings(
+            true,
+            Some(LocalCliTool::Codex),
+            CliPermissionMode::WorkspaceAuto,
+        )
+        .await
+        .unwrap();
+        p2_wait(&ctrl, || {
+            !ctrl.agent_tasks.executions(&allowed).is_empty()
+                && !ctrl.agent_tasks.executions(&fallback).is_empty()
+        })
+        .await;
+        for id in [&allowed, &fallback] {
+            assert_eq!(ctrl.agent_tasks.executions(id)[0].tool, LocalCliTool::Codex);
+        }
+        assert!(ctrl.agent_tasks.is_task_still_queued(&blocked));
+        assert!(ctrl.agent_tasks.executions(&blocked).is_empty());
+        assert_eq!(
+            ctrl.agent_tasks
+                .get_task_detail(&blocked)
+                .unwrap()
+                .effective_target_worker,
+            Some(TargetWorker::Claude)
+        );
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn v075_real_zero_exit_verifies_delivery_timeout_and_cancel() {
+        use crate::core::agent_tasks::{ResultSubmitInput, WorkerIdentity};
+        let (ctrl, p) = p2_controller().await;
+        let runner = &ctrl.cli_runner;
+        let tool = LocalCliTool::Codex;
+        let cwd = ctrl.profile.home.join("files/work");
+        let script = ctrl.profile.home.join(if cfg!(windows) {
+            "deliver.cmd"
+        } else {
+            "deliver.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(&script, "@echo off\r\nexit /b 0\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runner.set_custom_paths([(tool, script.display().to_string())].into());
+        for (scenario, expected) in [
+            ("deliver", "completed"),
+            ("early", "completed"),
+            ("timeout", "exited"),
+            ("cancel", "stopped"),
+        ] {
+            let id = p2_queue(&ctrl, &p, None, false);
+            let tasks = ctrl.agent_tasks.clone();
+            let claim_id = id.clone();
+            let result = || ResultSubmitInput {
+                summary: "done".into(),
+                ..Default::default()
+            };
+            runner.set_verifying_timeout_for_test(if scenario == "timeout" {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(3)
+            });
+            runner.set_before_spawn_hook_for_test(Arc::new(move || {
+                let run_id = tasks.executions(&claim_id)[0].run_id.clone();
+                let worker = WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "delivery".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                };
+                tasks
+                    .claim_with_run(&claim_id, worker, None, Some(&run_id))
+                    .unwrap();
+                if scenario == "early" {
+                    tasks
+                        .submit_result(&claim_id, "delivery", result())
+                        .unwrap();
+                }
+            }));
+            let reservation = runner.reserve_manual(&id, tool, 0).unwrap();
+            runner
+                .start_selected(
+                    Default::default(),
+                    Arc::downgrade(&ctrl.agent_tasks),
+                    reservation,
+                    || Ok(()),
+                    cwd.clone(),
+                    "deliver".into(),
+                    CliPermissionMode::WorkspaceAuto,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let view = || {
+                runner
+                    .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                    .runs
+                    .into_iter()
+                    .find(|v| v.task_id == id)
+                    .unwrap()
+            };
+            let desktop = || ctrl.desktop_task(ctrl.agent_tasks.get_task_detail(&id).unwrap());
+            if scenario != "early" {
+                p2_wait(&ctrl, || view().state == "verifying").await;
+                assert_eq!(runner.active_count(), 1);
+                assert!(!desktop().cli_interrupted);
+                if scenario == "deliver" {
+                    ctrl.agent_tasks
+                        .submit_result(&id, "delivery", result())
+                        .unwrap();
+                }
+                if scenario == "cancel" {
+                    assert!(ctrl.stop_agent_task_cli_run(&id));
+                }
+            }
+            p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+            let finished = view();
+            assert_eq!(finished.state, expected, "{scenario}: {finished:?}");
+            assert_eq!(finished.exit_code, Some(0));
+            let task = desktop();
+            assert!(task.cli_executions[0].claimed);
+            assert_eq!(task.cli_executions[0].outcome, expected);
+            assert_eq!(
+                task.cli_interrupted,
+                matches!(expected, "exited" | "stopped")
+            );
+        }
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn v075_zero_exit_verifying_cancel_requeue_and_soft_deny_race() {
+        use crate::core::agent_tasks::{ResultSubmitInput, WorkerIdentity};
+        let (ctrl, p) = p2_controller().await;
+        let runner = &ctrl.cli_runner;
+        let tool = LocalCliTool::Codex;
+        let cwd = ctrl.profile.home.join("files/work");
+        let script = ctrl.profile.home.join(if cfg!(windows) {
+            "soft-deny-race.cmd"
+        } else {
+            "soft-deny-race.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(
+            &script,
+            "@echo off\r\necho permission denied\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\necho permission denied\nexit 0\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        runner.set_custom_paths([(tool, script.display().to_string())].into());
+        runner.set_verifying_timeout_for_test(Duration::from_secs(3));
+        for (scenario, expected) in [
+            ("task_cancelled", "exited"),
+            ("task_requeued", "exited"),
+            ("deliver_beats_soft_deny", "completed"),
+        ] {
+            let id = p2_queue(&ctrl, &p, None, false);
+            let tasks = ctrl.agent_tasks.clone();
+            let claim_id = id.clone();
+            runner.set_before_spawn_hook_for_test(Arc::new(move || {
+                let run_id = tasks.executions(&claim_id)[0].run_id.clone();
+                let worker = WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "race-worker".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                };
+                tasks
+                    .claim_with_run(&claim_id, worker, None, Some(&run_id))
+                    .unwrap();
+            }));
+            let reservation = runner.reserve_manual(&id, tool, 0).unwrap();
+            runner
+                .start_selected(
+                    Default::default(),
+                    Arc::downgrade(&ctrl.agent_tasks),
+                    reservation,
+                    || Ok(()),
+                    cwd.clone(),
+                    "race".into(),
+                    CliPermissionMode::WorkspaceAuto,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            let view = || {
+                runner
+                    .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                    .runs
+                    .into_iter()
+                    .find(|v| v.task_id == id)
+                    .unwrap()
+            };
+            p2_wait(&ctrl, || view().state == "verifying").await;
+            match scenario {
+                "task_cancelled" => {
+                    ctrl.agent_tasks
+                        .cancel_task(None, "desktop:local", &id, Some("stop"))
+                        .unwrap();
+                }
+                "task_requeued" => {
+                    ctrl.agent_tasks
+                        .reply_task(
+                            None,
+                            "desktop:local",
+                            &id,
+                            serde_json::from_value(serde_json::json!({
+                                "action": "requeue",
+                                "message": "requeue"
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    ctrl.agent_tasks
+                        .submit_result(
+                            &id,
+                            "race-worker",
+                            ResultSubmitInput {
+                                summary: "delivered in verifying".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            p2_wait(&ctrl, || runner.active_and_reserved_count() == 0).await;
+            let finished = view();
+            assert_eq!(finished.state, expected, "{scenario}: {finished:?}");
+            assert_eq!(ctrl.agent_tasks.executions(&id)[0].outcome, expected);
+        }
         p2_finish(&ctrl).await;
     }
 

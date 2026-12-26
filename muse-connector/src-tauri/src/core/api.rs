@@ -903,6 +903,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/agent-tasks/capabilities", get(agent_task_capabilities))
         .route("/agent-tasks/spaces", get(agent_task_spaces))
         .route("/agent-tasks/feed", get(agent_task_feed))
+        .route(
+            "/agent-tasks/pending-results",
+            get(agent_task_pending_results),
+        )
+        .route(
+            "/agent-tasks/{task_id}/result-ack",
+            post(agent_task_result_ack),
+        )
         .route("/agent-tasks/{task_id}/ack", post(agent_task_ack))
         .route(
             "/agent-tasks/{task_id}/muse-result",
@@ -2442,6 +2450,7 @@ fn task_error_response(
 }
 
 enum TaskInspection {
+    PendingResults,
     List,
     Spaces,
     Feed,
@@ -2480,7 +2489,7 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
             200,
             &json!({
                 "protocol_version": 1,
-                "features": {"target_worker": true},
+                "features": {"target_worker": true, "space_policy": true, "pending_results": true, "result_ack": true},
                 "auto_dispatch_enabled": caps.enabled,
                 "default_worker": caps.default_worker,
                 "available_workers": caps.available_workers,
@@ -2493,6 +2502,9 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
 
 async fn agent_task_list(State(state): State<ApiState>, request: Request) -> Response {
     inspect_agent_tasks(state, request, TaskInspection::List).await
+}
+async fn agent_task_pending_results(State(state): State<ApiState>, request: Request) -> Response {
+    inspect_agent_tasks(state, request, TaskInspection::PendingResults).await
 }
 async fn agent_task_spaces(State(state): State<ApiState>, request: Request) -> Response {
     inspect_agent_tasks(state, request, TaskInspection::Spaces).await
@@ -2548,6 +2560,12 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
             Ok(q) => q,
             Err(e) => return task_error_response(&state, &parts, None, TaskError::Invalid(e)),
         };
+        if matches!(mode, TaskInspection::PendingResults) {
+            return exec_no_store_response(
+                200,
+                &tasks.pending_results(&principal.token_id, q.space_id.as_deref(), q.limit),
+            );
+        }
         let feed = matches!(mode, TaskInspection::Feed);
         // Keep one of the four control slots free for replies/cancellation. Never
         // hold the access read guard across a poll that could delay revocation.
@@ -2587,6 +2605,23 @@ async fn agent_task_ack(
     AxumPath(task_id): AxumPath<String>,
     request: Request,
 ) -> Response {
+    acknowledge_task(state, task_id, request, false).await
+}
+
+async fn agent_task_result_ack(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    acknowledge_task(state, task_id, request, true).await
+}
+
+async fn acknowledge_task(
+    state: ApiState,
+    task_id: String,
+    request: Request,
+    result_ack: bool,
+) -> Response {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Ack {
@@ -2608,6 +2643,15 @@ async fn agent_task_ack(
         let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
+        if result_ack {
+            return match tasks.ack_result(&principal.token_id, &task_id, req.note.as_deref()) {
+                Ok(view) => exec_no_store_response(200, &view),
+                Err(TaskError::Internal(_)) => {
+                    exec_no_store_response(500, &json!({"error":"result_ack_failed"}))
+                }
+                Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
+            };
+        }
         match tasks.ack_task(&principal.token_id, &task_id, req.note.as_deref()) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
@@ -6807,6 +6851,296 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v075_user_review_and_token_scoped_result_ack_http() {
+        use crate::core::agent_tasks::model::{AcceptanceMode, SpacePolicy};
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let b = &e.b.secret;
+        let task = e.submit("review", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let sid = task["space_id"].as_str().unwrap();
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks
+            .set_space_policy(
+                sid,
+                Some(SpacePolicy {
+                    acceptance_mode: Some(AcceptanceMode::User),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let spaces = e.http(a, "/spaces", None, 200).await;
+        assert!(spaces["spaces"].as_array().unwrap().iter().any(|s| s["space_id"]==sid && s["effective_policy"]["acceptance_mode"]=="user"));
+        assert!(
+            !e.http(b, "/spaces", None, 200)
+                .await
+                .to_string()
+                .contains(sid)
+        );
+        let ack = format!("/{id}/result-ack");
+        e.http(a, &ack, Some(Value::Null), 409).await;
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"worker","worker_kind":"codex"}),
+            true,
+        )
+        .await;
+        let submit = json!({"task_id":id,"worker_id":"worker","summary":"checked","self_reported_usage":{"model":"private-model"}});
+        e.rpc("muselink_submit_result", submit.clone(), true).await;
+        let list = e.http(a, "", None, 200).await;
+        assert_eq!(
+            list["tasks"][0]["available_actions"],
+            json!(["request_revision", "comment"])
+        );
+        let reply = format!("/{id}/reply");
+        let blocked = e
+            .http(a, &reply, Some(json!({"action":"accept"})), 409)
+            .await;
+        assert_eq!(
+            blocked["error"],
+            "space policy requires desktop user acceptance"
+        );
+        assert_eq!(
+            e.http(a, &format!("/{id}"), None, 200).await["status"],
+            "awaiting_review"
+        );
+        for action in ["comment", "request_revision"] {
+            e.http(
+                a,
+                &reply,
+                Some(json!({"action":action,"message":"review"})),
+                200,
+            )
+            .await;
+        }
+        e.rpc("muselink_submit_result", submit, true).await;
+        let done = tasks
+            .reply_task(
+                None,
+                "desktop",
+                id,
+                serde_json::from_value(json!({"action":"accept"})).unwrap(),
+            )
+            .unwrap();
+        assert!(done.result_ack_required && done.result_acked_at.is_none());
+        let pending = "/pending-results";
+        let page = e
+            .http(a, &format!("{pending}?limit=200&space_id={sid}"), None, 200)
+            .await;
+        assert_eq!(page["pending_results"][0]["task_id"], id);
+        assert_eq!(page["pending_results"][0]["summary"], "checked");
+        assert_eq!(page["pending_results"][0]["auto_accepted"], false);
+        for private in [
+            "private-model",
+            "effective_cwd",
+            "source_cwd",
+            "external_ref",
+            "full_log_rel_path",
+        ] {
+            assert!(!page.to_string().contains(private));
+        }
+        assert_eq!(e.http(b, pending, None, 200).await["total_pending"], 0);
+        e.http(&e.readonly.secret, pending, None, 403).await;
+        e.http(&e.readonly.secret, &ack, Some(Value::Null), 403)
+            .await;
+        let missing = e.http(b, &ack, Some(Value::Null), 404).await;
+        assert_eq!(
+            missing,
+            e.http(b, "/absent/result-ack", Some(Value::Null), 404)
+                .await
+        );
+        let feed = e.http(a, "/feed", None, 200).await;
+        assert_eq!(feed["items"][0]["result_summary"], "checked");
+        assert_eq!(feed["items"][0]["pending_result_ack"], true);
+        let first = e
+            .http(
+                a,
+                &ack,
+                Some(json!({"note":format!("ok{}{}",char::from(1),"中".repeat(510))})),
+                200,
+            )
+            .await;
+        assert_eq!(first["already_acked"], false);
+        let again = e.http(a, &ack, Some(Value::Null), 200).await;
+        assert_eq!(again["already_acked"], true);
+        assert_eq!(again["result_acked_at"], first["result_acked_at"]);
+        let events = tasks.get_task_detail(id).unwrap().events;
+        let detail = events.last().unwrap().detail.as_deref().unwrap();
+        assert_eq!(detail.chars().count(), 500);
+        assert!(!detail.chars().any(char::is_control));
+        assert_eq!(e.http(a, pending, None, 200).await["total_pending"], 0);
+        tasks.reserve_delete_for_test(id);
+        e.http(a, &ack, Some(Value::Null), 409).await;
+        e.http(b, &ack, Some(Value::Null), 404).await;
+    }
+
+    #[tokio::test]
+    async fn v075_extended_remote_full_requires_configured_and_valid_pin() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::remote_approval::{APPROVAL_COOKIE_NAME, RemoteApprovalMode};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let token = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "extended".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token;
+        let exec = ExecRuntime::new(&e.env.dir, true, access.clone());
+        e.env.state.attach_exec(exec.clone());
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let app = router(e.env.state.clone());
+        let code = remote.create_pairing_code("Phone").unwrap();
+        let (device, secret) = remote
+            .redeem_pairing_code(&code.code, Some("Phone"), None, |_| {})
+            .unwrap();
+        let version = access
+            .agent_token_views(true)
+            .into_iter()
+            .find(|t| t.id == token.id)
+            .unwrap()
+            .grant_version;
+        let request = |duration: u64, pin: Option<&str>, grant_id: Option<&str>| {
+            let payload = json!({
+                "token_id":token.id, "tier":"full", "confirmed":true, "duration_sec":duration, "pin":pin,
+                "expected":{"run_id":exec.run_id,"targets":{(token.id.clone()):{"grant_version":version,"grant_id":grant_id}}}
+            });
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/approval/api/timed-grants")
+                    .header("host", "127.0.0.1:18790")
+                    .header("origin", "http://127.0.0.1:18790")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, format!("{APPROVAL_COOKIE_NAME}={secret}"))
+                    .header("x-muselink-csrf", &device.csrf_token)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+        };
+        let first = request(86400, None, None).await.unwrap();
+        assert_eq!(first.status(), 200);
+        let prior = exec.active_timed_grants()[0].grant_id.clone();
+        for (set, pin, code) in [
+            (false, Some("9527"), "pin_required"),
+            (true, None, "pin_required"),
+            (true, Some("0000"), "pin_invalid"),
+        ] {
+            if set && !remote.has_pin() {
+                remote.set_pin("9527").unwrap();
+            }
+            let response = request(86401, pin, Some(&prior)).await.unwrap();
+            assert_eq!(response.status(), 403);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], code);
+            assert_eq!(exec.active_timed_grants()[0].grant_id, prior);
+        }
+        let extended = request(72 * 3600, Some("9527"), Some(&prior))
+            .await
+            .unwrap();
+        assert_eq!(extended.status(), 200);
+        assert_eq!(exec.active_timed_grants()[0].duration_sec, 72 * 3600);
+    }
+
+    #[tokio::test]
+    async fn v075_paired_remote_repeated_missing_and_deleting_approval_http() {
+        let e = CollaborationEnv::new();
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            crate::core::remote_approval::RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.set_inbox_mode(crate::core::agent_tokens::AgentTaskInboxMode::StrictApproval);
+        let task = e.submit("remote", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let app = router(e.env.state.clone());
+        let issue = remote.create_pairing_code("Phone").unwrap();
+        let post = |path: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", "127.0.0.1:18790")
+                .header("origin", "http://127.0.0.1:18790")
+                .header("content-type", "application/json")
+        };
+        let paired = app
+            .clone()
+            .oneshot(
+                post("/approval/api/pair")
+                    .body(Body::from(
+                        json!({"code":issue.code,"label":"Phone"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), 200);
+        let cookie = paired.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let state: Value =
+            serde_json::from_slice(&to_bytes(paired.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        for (target, status, code) in [
+            (id, 200, ""),
+            (id, 409, "task_not_awaiting_approval"),
+            ("absent", 404, "task_not_found"),
+            (id, 409, "task_being_deleted"),
+        ] {
+            if code == "task_being_deleted" {
+                tasks.reserve_delete_for_test(id);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    post(&format!("/approval/api/task-approvals/{target}/decide"))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-muselink-csrf", state["csrf_token"].as_str().unwrap())
+                        .body(Body::from(json!({"decision":"approve"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let actual = response.status().as_u16();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(actual, status, "{body}");
+            assert_eq!(body["state"]["authenticated"], true);
+            if status != 200 {
+                assert_eq!(body["error"], code);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn p2_capabilities_only_publish_permitted_cached_ids() {
         use crate::core::cli_runner::{CliRunner, LocalCliTool::*};
         let e = CollaborationEnv::new();
@@ -6826,7 +7160,7 @@ mod tests {
         let tokens = e.env.state.access().unwrap().agent_tokens_path();
         let before = std::fs::read(tokens).unwrap();
         let path = "/capabilities";
-        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true},
+        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true,"space_policy":true,"pending_results":true,"result_ack":true},
             "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"],
             "connected_mcp_workers":[]});
         assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);

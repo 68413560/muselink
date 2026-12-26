@@ -32,6 +32,7 @@ pub(crate) const MAX_CONCURRENT_AUTO_RUNS: usize = 2;
 const MAX_AUTO_PREFLIGHT_RETRIES: u32 = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const VERIFYING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTH_AUTO_DISPATCH_COOLDOWN: Duration = Duration::from_secs(60);
 #[cfg(test)]
 pub(crate) const DEFAULT_CLI_RUN_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -1381,6 +1382,8 @@ impl Drop for AutoDispatchReservation {
 }
 
 struct RunnerInner {
+    #[cfg(test)]
+    verifying_timeout: Duration,
     reservations: HashMap<String, AutoReservation>,
     next_reservation: u64,
     pending_slot_wakeup: bool,
@@ -1428,6 +1431,8 @@ impl CliRunner {
             #[cfg(test)]
             before_spawn: Arc::new(Mutex::new(None)),
             inner: Arc::new(Mutex::new(RunnerInner {
+                #[cfg(test)]
+                verifying_timeout: VERIFYING_HANDSHAKE_TIMEOUT,
                 reservations: HashMap::new(),
                 next_reservation: 0,
                 pending_slot_wakeup: false,
@@ -1498,6 +1503,11 @@ impl CliRunner {
             None,
             None,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_verifying_timeout_for_test(&self, timeout: Duration) {
+        self.inner.lock().unwrap().verifying_timeout = timeout;
     }
 
     #[cfg(test)]
@@ -2449,8 +2459,26 @@ impl CliRunner {
     }
 
     pub(crate) fn stop_run(&self, task_id: &str) -> bool {
+        self.stop_run_inner(task_id, false)
+    }
+
+    pub(crate) fn stop_terminal_run(&self, task_id: &str) {
+        self.stop_run_inner(task_id, true);
+    }
+
+    fn stop_run_inner(&self, task_id: &str, terminal_cleanup: bool) -> bool {
         let (stopped, cancel_tx, wake_slot) = {
             let mut guard = self.inner.lock().unwrap();
+            // No child remains during verification. A terminal ledger update is
+            // the awaited signal, not a request to cancel the handshake.
+            if terminal_cleanup
+                && guard
+                    .runs
+                    .get(task_id)
+                    .is_some_and(|v| v.state == "verifying")
+            {
+                return false;
+            }
             if let Some(run) = guard.active.get_mut(task_id) {
                 run.cancelled = true;
                 (true, run.cancel_tx.take(), false)
@@ -2578,6 +2606,91 @@ async fn terminate_child_tree(
     kill_owned_group(child);
     let _ = child.kill().await;
     let _ = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, child.wait()).await;
+}
+
+// The normal finish path owns the slot again as soon as the await returns.
+// Dropping the future (or a panicking callback) must not strand capacity.
+struct VerificationSlot<'a> {
+    inner: &'a Mutex<RunnerInner>,
+    task_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for VerificationSlot<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active.remove(self.task_id);
+            guard.pending_slot_wakeup = false;
+            if let Some(view) = guard.runs.get_mut(self.task_id) {
+                view.state = "stopped";
+                view.finished_at = Some(now_iso());
+            }
+        }
+    }
+}
+
+async fn verify_zero_exit(
+    ledger: &Ledger,
+    inner: &Mutex<RunnerInner>,
+    on_change: &Arc<dyn Fn() + Send + Sync>,
+    task_id: &str,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> &'static str {
+    use super::agent_tasks::runtime::ZeroExitDeliveryState;
+
+    let Some(runtime) = ledger.upgrade() else {
+        return "exited";
+    };
+    // Subscribe before reading to cover submissions racing process exit.
+    let mut changes = runtime.subscribe();
+    match runtime.zero_exit_delivery_state(task_id) {
+        ZeroExitDeliveryState::Delivered => return "completed",
+        ZeroExitDeliveryState::NotDelivered => return "exited",
+        ZeroExitDeliveryState::ClaimedWaiting => {}
+    }
+    let mut slot = VerificationSlot {
+        inner,
+        task_id,
+        armed: true,
+    };
+    #[cfg(not(test))]
+    let timeout = VERIFYING_HANDSHAKE_TIMEOUT;
+    #[cfg(test)]
+    let timeout = inner.lock().unwrap().verifying_timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
+    {
+        let mut guard = inner.lock().unwrap();
+        if let Some(view) = guard.runs.get_mut(task_id) {
+            view.state = "verifying";
+        }
+    }
+    on_change();
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => break "stopped",
+            _ = tokio::time::sleep_until(deadline) => {
+                break match runtime.zero_exit_delivery_state(task_id) {
+                    ZeroExitDeliveryState::Delivered => "completed",
+                    ZeroExitDeliveryState::ClaimedWaiting | ZeroExitDeliveryState::NotDelivered => "exited",
+                };
+            }
+            changed = changes.changed() => {
+                match runtime.zero_exit_delivery_state(task_id) {
+                    ZeroExitDeliveryState::Delivered => break "completed",
+                    ZeroExitDeliveryState::NotDelivered => break "exited",
+                    ZeroExitDeliveryState::ClaimedWaiting => {
+                        if changed.is_err() {
+                            break "exited";
+                        }
+                    }
+                }
+            }
+        }
+    };
+    slot.armed = false;
+    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2935,7 +3048,24 @@ async fn run_managed_cli(
             } else {
                 output_tail.as_deref()
             };
-            let unclaimed_error = verifier.and_then(|cb| cb(&task_id, tool, check_tail));
+            let was_claimed_waiting = ledger
+                .upgrade()
+                .is_some_and(|rt| rt.is_task_claimed_without_submission(&task_id));
+            // Give a claimed task its bounded verifying handshake before running
+            // stalled soft-deny diagnostics so in-flight MCP submissions are not
+            // misclassified as failures. Unclaimed tasks still diagnose immediately.
+            let state =
+                verify_zero_exit(&ledger, &inner, &on_change, &task_id, &mut cancel_rx).await;
+            let should_diagnose = state == "exited"
+                && (!was_claimed_waiting
+                    || ledger
+                        .upgrade()
+                        .is_some_and(|rt| rt.is_task_claimed_without_submission(&task_id)));
+            let unclaimed_error = if should_diagnose {
+                verifier.and_then(|cb| cb(&task_id, tool, check_tail))
+            } else {
+                None
+            };
             if let Some(err_msg) = unclaimed_error {
                 record_auth_cooldown_if_needed(stderr_tail.as_deref());
                 finish_run(
@@ -2958,7 +3088,7 @@ async fn run_managed_cli(
                     &on_change,
                     &on_finished,
                     &task_id,
-                    "exited",
+                    state,
                     status.code(),
                     output_tail,
                     None,

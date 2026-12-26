@@ -41,11 +41,12 @@ use super::super::cli_runner::{AutoStartError, TargetWorker, infer_mcp_client_ta
 use super::super::token;
 use super::git_ops;
 use super::model::{
-    AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView,
-    AgentTaskSubmitRequest, AgentTasksSnapshot, ChecklistItem, ClarificationQuestion,
-    ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
+    AcceptanceMode, AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus,
+    AgentTaskStatusView, AgentTaskSubmitRequest, AgentTasksSnapshot, BatchAcceptOutcome,
+    BatchAcceptSkipped, ChecklistItem, ChecklistStatus, ClarificationQuestion, ConnectedMcpClient,
+    DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID, EffectivePolicy,
     GitBaseline, HandoffFilePreview, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
-    ManagedWorktreeState, PurgeArchivedOutcome, RevisionFeedback, TaskApprovalHint,
+    ManagedWorktreeState, PurgeArchivedOutcome, RevisionFeedback, SpacePolicy, TaskApprovalHint,
     TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan,
     TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun, WorkerIdentity,
     WorkspaceMode, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
@@ -162,6 +163,7 @@ pub struct McpTaskSummary {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpClaimPayload {
+    pub effective_require_plan_review: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,6 +249,57 @@ struct RuntimeState {
     committed_baselines: HashMap<String, GitBaseline>,
     committed_idempotency: HashMap<String, IdempotencyEntry>,
     committed_short_code_seq: u64,
+}
+
+fn effective_policy_for_space(st: &RuntimeState, space_id: &str) -> EffectivePolicy {
+    let policy = st
+        .spaces
+        .iter()
+        .find(|s| s.space_id == space_id)
+        .and_then(|s| s.policy.as_ref());
+    EffectivePolicy::resolve(st.inbox_mode, st.default_workspace_mode, policy)
+}
+
+fn evaluate_auto_accept_gate(result: &TaskResult) -> Result<(), Vec<&'static str>> {
+    let git = &result.git_evidence;
+    let mut reasons = Vec::new();
+    if !git.git_available {
+        reasons.push("git_unavailable");
+    }
+    if git.evidence_complete != Some(true) {
+        reasons.push("evidence_incomplete");
+    }
+    if !git.drift_warnings.is_empty() {
+        reasons.push("drift_warnings_present");
+    }
+    if !git.sensitive_paths_touched.is_empty() {
+        reasons.push("sensitive_paths_touched");
+    }
+    if !git.out_of_scope_paths_touched.is_empty() {
+        reasons.push("out_of_scope_paths_touched");
+    }
+    if !result.unverified.is_empty() {
+        reasons.push("unverified_items_present");
+    }
+    if result
+        .checklist
+        .iter()
+        .any(|c| matches!(c.status, ChecklistStatus::Failed | ChecklistStatus::Blocked))
+    {
+        reasons.push("checklist_not_passed");
+    }
+    if result
+        .side_effects
+        .iter()
+        .any(|s| s.reversible == Some(false))
+    {
+        reasons.push("irreversible_side_effects");
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons)
+    }
 }
 
 impl RuntimeState {
@@ -537,6 +590,14 @@ fn collect_active_mcp_workers(
     set.into_iter().collect()
 }
 
+/// 托管 CLI 以退出码 0 结束时的任务交付状态，用于区分「已正常交付」「仍在等待 MCP 落盘」与「被取消/重排队/失败等非交付退出」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZeroExitDeliveryState {
+    ClaimedWaiting,
+    Delivered,
+    NotDelivered,
+}
+
 impl AgentTaskRuntime {
     pub(crate) fn new(
         bridge_home: &Path,
@@ -685,6 +746,11 @@ impl AgentTaskRuntime {
     #[cfg(test)]
     pub(crate) fn set_before_execution_save_hook_for_test(&self, cb: Box<dyn Fn() + Send + Sync>) {
         let _ = self.before_execution_save.set(cb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_delete_for_test(&self, task_id: &str) {
+        self.write_state().deleting.insert(task_id.to_owned());
     }
 
     #[cfg(test)]
@@ -925,6 +991,11 @@ impl AgentTaskRuntime {
                     }
                 }
                 TaskSpaceSummary {
+                    effective_policy: EffectivePolicy::resolve(
+                        st.inbox_mode,
+                        st.default_workspace_mode,
+                        space.policy.as_ref(),
+                    ),
                     space: space.clone(),
                     total_tasks: total,
                     active_tasks: active,
@@ -1086,14 +1157,27 @@ impl AgentTaskRuntime {
 
     /// 任务已被认领进入 Planning/Running，但尚未提交方案、未提问澄清、未提交结果（用于检测无头 CLI soft-deny 退出码 0 滞留）。
     pub fn is_task_claimed_without_submission(&self, task_id: &str) -> bool {
+        self.zero_exit_delivery_state(task_id) == ZeroExitDeliveryState::ClaimedWaiting
+    }
+
+    pub(crate) fn zero_exit_delivery_state(&self, task_id: &str) -> ZeroExitDeliveryState {
         let st = self.state.lock().unwrap();
-        st.tasks.get(task_id).is_some_and(|t| {
-            !st.is_effectively_archived(t)
-                && matches!(
-                    t.status,
-                    AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running
-                )
-        })
+        let Some(t) = st.tasks.get(task_id) else {
+            return ZeroExitDeliveryState::NotDelivered;
+        };
+        if st.is_effectively_archived(t) {
+            return ZeroExitDeliveryState::NotDelivered;
+        }
+        match t.status {
+            AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running => {
+                ZeroExitDeliveryState::ClaimedWaiting
+            }
+            AgentTaskStatus::AwaitingPlanReview
+            | AgentTaskStatus::NeedsInput
+            | AgentTaskStatus::AwaitingReview
+            | AgentTaskStatus::Completed => ZeroExitDeliveryState::Delivered,
+            _ => ZeroExitDeliveryState::NotDelivered,
+        }
     }
 
     pub fn attention_counts(&self) -> (usize, usize) {
@@ -1150,7 +1234,13 @@ impl AgentTaskRuntime {
             .filter(|t| {
                 !st.is_effectively_archived(t) && t.status == AgentTaskStatus::AwaitingApproval
             })
-            .map(|t| approval_view_of(t, now_ms))
+            .map(|t| {
+                approval_view_with_policy(
+                    t,
+                    now_ms,
+                    effective_policy_for_space(st, &t.space_id).force_plan_review,
+                )
+            })
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         list
@@ -1656,6 +1746,7 @@ impl AgentTaskRuntime {
         });
         let now = now_iso();
         let space = TaskSpace {
+            policy: None,
             space_id: format!("spc_{}", short_id()),
             name: clean_name,
             description: clean_desc,
@@ -1670,6 +1761,30 @@ impl AgentTaskRuntime {
         st.pending.spaces = true;
         self.finish(st)?;
         Ok(space)
+    }
+
+    pub fn set_space_policy(
+        &self,
+        space_id: &str,
+        policy: Option<SpacePolicy>,
+    ) -> Result<TaskSpace, TaskError> {
+        let mut st = self.write_state();
+        let space = st
+            .spaces
+            .iter_mut()
+            .find(|s| s.space_id == space_id)
+            .ok_or(TaskError::NotFound)?;
+        if space.archived {
+            return Err(TaskError::Conflict(
+                "cannot update policy of an archived space".into(),
+            ));
+        }
+        space.policy = policy.filter(|p| !p.is_empty());
+        space.updated_at = now_iso();
+        let updated = space.clone();
+        st.pending.spaces = true;
+        self.finish(st)?;
+        Ok(updated)
     }
 
     pub fn rename_space(
@@ -1881,11 +1996,12 @@ impl AgentTaskRuntime {
         // Resolve or auto-create target space (explicitly targeting an archived space is rejected).
         let space_id = self.resolve_or_create_space_locked(&mut st, &spec)?;
         let spec_hash = spec.compute_hash();
-        let workspace_mode = spec.workspace_mode.unwrap_or(st.default_workspace_mode);
+        let effective = effective_policy_for_space(&st, &space_id);
+        let workspace_mode = spec.workspace_mode.unwrap_or(effective.workspace_mode);
         let now = now_iso();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        let direct_inbox = st.inbox_mode == AgentTaskInboxMode::NotifyDirect;
+        let direct_inbox = effective.inbox_mode == AgentTaskInboxMode::NotifyDirect;
         let (initial_status, terminal_reason) = if direct_inbox {
             st.gate(
                 &spec.depends_on,
@@ -1901,6 +2017,11 @@ impl AgentTaskRuntime {
         let short_code = st.allocate_short_code();
         let token_rotation_epoch = self.access.token_rotation_epoch(&principal.token_id);
         let mut record = TaskRecord {
+            space_default_worker: effective.default_worker,
+            result_ack_required: false,
+            result_acked_at: None,
+            auto_accepted: false,
+            completed_at: None,
             routing_override: None,
             routing_override_by: None,
             routing_generation: 0,
@@ -1982,7 +2103,7 @@ impl AgentTaskRuntime {
         st.pending.index = true;
 
         let approval_view = (initial_status == AgentTaskStatus::AwaitingApproval)
-            .then(|| approval_view_of(&record, now_ms));
+            .then(|| approval_view_with_policy(&record, now_ms, effective.force_plan_review));
         let task_title = record.spec.title.clone();
         st.tasks.insert(task_id.clone(), record);
         let status_view = self.finish_view(st, &task_id)?;
@@ -2100,6 +2221,115 @@ impl AgentTaskRuntime {
         Ok(result)
     }
 
+    fn accept_review(
+        &self,
+        record: &mut TaskRecord,
+        actor: &str,
+        note: Option<String>,
+        remote: bool,
+    ) {
+        let now = now_iso();
+        record.status = AgentTaskStatus::Completed;
+        if let Some(result) = &mut record.latest_result {
+            result.status = AgentTaskStatus::Completed;
+        }
+        record.completed_at = Some(now.clone());
+        record.result_ack_required = !remote && record.direction == TaskDirection::MuseToAgent;
+        record.result_acked_at = remote.then(|| now.clone());
+        record.updated_at = now;
+        self.push_event(
+            record,
+            "accepted",
+            actor,
+            Some(AgentTaskStatus::Completed),
+            note,
+        );
+    }
+
+    pub fn batch_accept_tasks(
+        &self,
+        task_ids: &[String],
+        actor_label: &str,
+        note: Option<&str>,
+    ) -> Result<BatchAcceptOutcome, TaskError> {
+        if !(1..=50).contains(&task_ids.len()) {
+            return Err(TaskError::Invalid("expected 1 to 50 task IDs".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut outcome = BatchAcceptOutcome {
+            accepted_ids: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let note = note
+            .map(|s| sanitize_multiline(s, 4000))
+            .filter(|s| !s.is_empty());
+        let mut st = self.write_state();
+        for id in task_ids.iter().filter(|id| seen.insert(id.as_str())) {
+            let reason = match st.tasks.get(id) {
+                None => "task_not_found",
+                Some(_) if st.deleting.contains(id) => "task_being_deleted",
+                Some(t) if st.is_effectively_archived(t) => "task_archived",
+                Some(t) if t.direction != TaskDirection::MuseToAgent => "wrong_direction",
+                Some(t) if t.status != AgentTaskStatus::AwaitingReview => "not_awaiting_review",
+                Some(_) => {
+                    self.accept_review(
+                        st.tasks.get_mut(id).unwrap(),
+                        actor_label,
+                        note.clone(),
+                        false,
+                    );
+                    outcome.accepted_ids.push(id.clone());
+                    continue;
+                }
+            };
+            outcome.skipped.push(BatchAcceptSkipped {
+                task_id: id.clone(),
+                reason: reason.into(),
+            });
+        }
+        if !outcome.accepted_ids.is_empty() {
+            self.finish(st)?;
+        }
+        Ok(outcome)
+    }
+
+    pub fn ack_result(
+        &self,
+        token: &str,
+        task_id: &str,
+        note: Option<&str>,
+    ) -> Result<Value, TaskError> {
+        let mut st = self.write_state();
+        st.check_visible(task_id, Some(token))?;
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".into()));
+        }
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        if record.direction != TaskDirection::MuseToAgent
+            || record.status != AgentTaskStatus::Completed
+        {
+            return Err(TaskError::Conflict("task is not completed".into()));
+        }
+        let already_acked = record.result_acked_at.is_some();
+        let timestamp = record.result_acked_at.get_or_insert_with(now_iso).clone();
+        if !already_acked {
+            record.updated_at = timestamp.clone();
+            let actor = format!("muse:{}", record.token_label);
+            self.push_event(
+                record,
+                "result_acked",
+                &actor,
+                Some(AgentTaskStatus::Completed),
+                note.map(|s| sanitize_single_line(s, 500))
+                    .filter(|s| !s.is_empty()),
+            );
+            self.finish(st)?;
+        }
+        Ok(
+            serde_json::json!({"task_id":task_id,"status":"completed","result_acked_at":timestamp,"already_acked":already_acked}),
+        )
+    }
+
     pub fn reply_task(
         &self,
         token_id: Option<&str>,
@@ -2112,6 +2342,10 @@ impl AgentTaskRuntime {
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
+        let desktop_only = token_id.is_some()
+            && req.action == AgentTaskReplyAction::Accept
+            && effective_policy_for_space(&st, &st.tasks[task_id].space_id).acceptance_mode
+                == AcceptanceMode::User;
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if record.status == AgentTaskStatus::EscalatedToUser
             && req.action == AgentTaskReplyAction::Requeue
@@ -2255,18 +2489,12 @@ impl AgentTaskRuntime {
                         "task is not awaiting review".to_owned(),
                     ));
                 }
-                record.status = AgentTaskStatus::Completed;
-                if let Some(res) = record.latest_result.as_mut() {
-                    res.status = AgentTaskStatus::Completed;
+                if desktop_only {
+                    return Err(TaskError::Conflict(
+                        "space policy requires desktop user acceptance".into(),
+                    ));
                 }
-                record.updated_at = now;
-                self.push_event(
-                    record,
-                    "accepted",
-                    actor_label,
-                    Some(AgentTaskStatus::Completed),
-                    message,
-                );
+                self.accept_review(record, actor_label, message, token_id.is_some());
             }
             AgentTaskReplyAction::RequestRevision => {
                 if record.status != AgentTaskStatus::AwaitingReview {
@@ -3357,7 +3585,8 @@ impl AgentTaskRuntime {
                     cwd: t.spec.cwd.clone(),
                     status: t.status,
                     workspace_mode: t.workspace_mode,
-                    require_plan_review: t.spec.require_plan_review,
+                    require_plan_review: t.spec.require_plan_review
+                        || effective_policy_for_space(&st, &t.space_id).force_plan_review,
                     revision: t.revision,
                     max_revisions: t.spec.max_revisions,
                     handoff_count: t.handoff_count,
@@ -3783,7 +4012,6 @@ impl AgentTaskRuntime {
             source_cwd,
             prev_effective_cwd,
             requested_mode,
-            require_plan,
             dep_count,
             upstreams,
             existing_wt,
@@ -3879,7 +4107,6 @@ impl AgentTaskRuntime {
                 record.source_cwd.clone(),
                 record.effective_cwd.clone(),
                 record.workspace_mode,
-                record.spec.require_plan_review,
                 deps.len(),
                 upstreams,
                 record
@@ -4024,9 +4251,13 @@ impl AgentTaskRuntime {
             }
         };
 
+        let existing_handoff_files = self.store.scan_handoff_files(task_id);
         // Phase 3: Commit claim state & baseline under lock.
         let mut st = self.current_state();
         st.preparing.remove(task_id);
+        let task = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+        let require_plan = task.spec.require_plan_review
+            || effective_policy_for_space(&st, &task.space_id).force_plan_review;
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if record.status != AgentTaskStatus::Claimed {
             // A controller may requeue while Git is creating the first checkout.
@@ -4123,14 +4354,14 @@ impl AgentTaskRuntime {
             .as_ref()
             .map(|r| r.summary.clone())
             .filter(|s| !s.trim().is_empty());
-        let existing_handoff_files = self.store.scan_handoff_files(&record_task_id);
 
         let space_context = st
             .spaces
             .iter()
             .find(|s| s.space_id == record_space_id)
             .and_then(|s| s.description.clone());
-        let mut notice = build_boundary_notice(&effective_cwd, &handoff_dir, &record_spec);
+        let mut notice =
+            build_boundary_notice(&effective_cwd, &handoff_dir, &record_spec, require_plan);
 
         for context in &upstream_contexts {
             notice.push_str(&format!(
@@ -4198,6 +4429,7 @@ impl AgentTaskRuntime {
             notice.push_str("\nReview bundled messages, prior plan, and answered clarifications in this claim payload before making changes.");
         }
         let payload = McpClaimPayload {
+            effective_require_plan_review: require_plan,
             previous_attempt,
             short_code: record_short_code,
             failed_attempts: record_failed_attempts,
@@ -4439,6 +4671,8 @@ impl AgentTaskRuntime {
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
+        let task = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+        let policy = effective_policy_for_space(&st, &task.space_id);
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         ensure_worker_owner(record, worker_id)?;
         if record.last_change_seq != version
@@ -4453,6 +4687,21 @@ impl AgentTaskRuntime {
             ));
         }
 
+        let auto = record.direction == TaskDirection::MuseToAgent
+            && policy.acceptance_mode == AcceptanceMode::AutoWhenClean;
+        // Preserve the existing manual-review submission path. A forced plan or
+        // automatic completion cannot skip a required review, even after a move.
+        if (policy.force_plan_review || (auto && record.spec.require_plan_review))
+            && !record
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.approved == Some(true))
+        {
+            return Err(TaskError::Conflict(
+                "plan approval required before result submission".into(),
+            ));
+        }
+
         if let Some(ext) = input.external_ref
             && let Ok(encoded) = serde_json::to_vec(&ext)
             && encoded.len() <= super::model::MAX_EXTERNAL_REF_BYTES
@@ -4464,15 +4713,36 @@ impl AgentTaskRuntime {
         let now = now_iso();
         let actor_label = format!("worker:{worker_id}");
         let failed_attempts = clean_failed_attempts(input.failed_attempts, &actor_label, &now);
-        let side_effects = clean_side_effects(input.side_effects, &actor_label, &now);
-        let unverified = clean_unverified(input.unverified);
+        // Evaluate the full submission before applying storage limits. A late
+        // blocked checklist item or irreversible action must not disappear.
+        let mut result = TaskResult {
+            task_id: record.task_id.clone(),
+            status: AgentTaskStatus::AwaitingReview,
+            revision: record.revision,
+            worker: record.worker.clone(),
+            git_evidence,
+            handoff_files,
+            verification_runs: input.verification_runs.into_iter().take(24).collect(),
+            checklist: input.checklist,
+            failed_attempts,
+            unverified: clean_unverified(input.unverified),
+            side_effects: input.side_effects,
+            summary,
+            summary_truncated,
+            full_log_rel_path: Some(self.store.full_log_rel_path(task_id)),
+            self_reported_usage: None,
+            submitted_at: now.clone(),
+        };
+        let decision = auto.then(|| evaluate_auto_accept_gate(&result));
+        result.checklist.truncate(24);
+        result.side_effects = clean_side_effects(result.side_effects, &actor_label, &now);
         let dropped_failed =
-            merge_failed_attempts(&mut record.failed_attempts, failed_attempts.clone());
+            merge_failed_attempts(&mut record.failed_attempts, result.failed_attempts.clone());
         record.failed_attempts_dropped = record
             .failed_attempts_dropped
             .saturating_add(dropped_failed);
         let (dropped_effects, dropped_irrev) =
-            merge_side_effects(&mut record.side_effects, side_effects.clone());
+            merge_side_effects(&mut record.side_effects, result.side_effects.clone());
         record.side_effects_dropped = record.side_effects_dropped.saturating_add(dropped_effects);
         record.irreversible_side_effects_dropped = record
             .irreversible_side_effects_dropped
@@ -4508,28 +4778,8 @@ impl AgentTaskRuntime {
             run.reported_effort = Some(eff);
         }
 
-        let public_usage = crate::core::cli_model::sanitize_public_usage(input.self_reported_usage);
-
-        let result = TaskResult {
-            task_id: record.task_id.clone(),
-            status: AgentTaskStatus::AwaitingReview,
-            revision: record.revision,
-            worker: record.worker.clone(),
-            git_evidence,
-            handoff_files,
-            verification_runs: input.verification_runs.into_iter().take(24).collect(),
-            checklist: input.checklist.into_iter().take(24).collect(),
-            failed_attempts,
-            unverified,
-            side_effects,
-            summary,
-            summary_truncated,
-            full_log_rel_path: Some(self.store.full_log_rel_path(task_id)),
-            self_reported_usage: public_usage,
-            submitted_at: now.clone(),
-        };
-
-        record.latest_result = Some(result.clone());
+        result.self_reported_usage =
+            crate::core::cli_model::sanitize_public_usage(input.self_reported_usage);
         record.status = AgentTaskStatus::AwaitingReview;
         record.host_restarted_stale = false;
         record.updated_at = now;
@@ -4545,8 +4795,39 @@ impl AgentTaskRuntime {
             Some(AgentTaskStatus::AwaitingReview),
             drift_note,
         );
+        if let Some(decision) = decision {
+            self.apply_auto_accept(record, &mut result, decision);
+        }
+        record.latest_result = Some(result.clone());
         self.finish(st)?;
         Ok(result)
+    }
+
+    fn apply_auto_accept(
+        &self,
+        record: &mut TaskRecord,
+        result: &mut TaskResult,
+        decision: Result<(), Vec<&'static str>>,
+    ) {
+        const ACTOR: &str = "policy:auto_accept_when_clean";
+        match decision {
+            Ok(()) => {
+                result.status = AgentTaskStatus::Completed;
+                record.status = result.status;
+                record.auto_accepted = true;
+                record.completed_at = Some(record.updated_at.clone());
+                record.result_ack_required = true;
+                record.result_acked_at = None;
+                self.push_event(record, "auto_accepted", ACTOR, Some(record.status), None);
+            }
+            Err(reasons) => self.push_event(
+                record,
+                "auto_accept_fallback",
+                ACTOR,
+                Some(record.status),
+                Some(reasons.join(", ")),
+            ),
+        }
     }
 
     // ---------- Managed Worktree Actions (Desktop UI) ----------
@@ -5425,6 +5706,7 @@ impl AgentTaskRuntime {
             }
             let now = now_iso();
             let space = TaskSpace {
+                policy: None,
                 space_id: format!("spc_{}", short_id()),
                 name: requested.clone(),
                 description: None,
@@ -5943,7 +6225,14 @@ impl AgentTaskRuntime {
         disk_usage: TaskDiskUsage,
         events: Vec<TaskEvent>,
     ) -> TaskDetailView {
+        let policy = effective_policy_for_space(&self.state.lock().unwrap(), &record.space_id);
         TaskDetailView {
+            space_default_worker: record.space_default_worker,
+            effective_acceptance_mode: policy.acceptance_mode,
+            effective_require_plan_review: record.spec.require_plan_review
+                || policy.force_plan_review,
+            result_ack_required: record.result_ack_required,
+            result_acked_at: record.result_acked_at.clone(),
             target_worker: record.spec.target_worker,
             effective_target_worker: record.effective_target_worker(),
             routing_generation: record.routing_generation,
@@ -6050,6 +6339,14 @@ fn ensure_worker_owner(record: &TaskRecord, worker_id: &str) -> Result<(), TaskE
 }
 
 fn approval_view_of(record: &TaskRecord, now_ms: i64) -> TaskApprovalView {
+    approval_view_with_policy(record, now_ms, false)
+}
+
+fn approval_view_with_policy(
+    record: &TaskRecord,
+    now_ms: i64,
+    force_plan_review: bool,
+) -> TaskApprovalView {
     let expires_in_sec = record
         .approval_expires_at_ms
         .map(|exp| ((exp - now_ms).max(0) / 1000) as u64)
@@ -6074,7 +6371,8 @@ fn approval_view_of(record: &TaskRecord, now_ms: i64) -> TaskApprovalView {
         acceptance_count: record.spec.acceptance_criteria.len(),
         out_of_scope_count: record.spec.out_of_scope.len(),
         workspace_mode: record.workspace_mode,
-        require_plan_review: record.spec.require_plan_review,
+        require_plan_review: record.spec.require_plan_review
+            || (force_plan_review && record.direction == TaskDirection::MuseToAgent),
         created_at: record.created_at.clone(),
         expires_in_sec,
     }
@@ -6125,6 +6423,8 @@ fn status_view_of(
         .filter(|_| record.direction == TaskDirection::AgentToMuse);
     AgentTaskStatusView {
         target_worker: record.spec.target_worker,
+        result_ack_required: record.result_ack_required,
+        result_acked_at: record.result_acked_at.clone(),
         effective_target_worker: record.effective_target_worker(),
         routing_generation: record.routing_generation,
         task_id: record.task_id.clone(),
@@ -6202,6 +6502,7 @@ fn build_boundary_notice(
     effective_cwd: &Path,
     handoff_dir: &Path,
     spec: &super::model::TaskSpec,
+    require_plan: bool,
 ) -> String {
     let mut lines = vec![
         format!(
@@ -6224,7 +6525,7 @@ fn build_boundary_notice(
     if !spec.out_of_scope.is_empty() {
         lines.push(format!("Out of scope: {}", spec.out_of_scope.join("; ")));
     }
-    if spec.require_plan_review {
+    if require_plan {
         lines.push(
             "PLAN-FIRST GATE: Inspect code only, then call muselink_submit_plan and wait for approval before editing files."
                 .to_owned(),
@@ -6361,6 +6662,493 @@ mod tests {
             max_revisions: Some(2),
             idempotency_key: idem.to_owned(),
         }
+    }
+
+    fn v075_request(key: &str) -> AgentTaskSubmitRequest {
+        let mut req = sample_req(key, None);
+        req.space = None;
+        req.require_plan_review = false;
+        req
+    }
+
+    fn v075_policy(mode: AcceptanceMode) -> SpacePolicy {
+        SpacePolicy {
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            acceptance_mode: Some(mode),
+            ..Default::default()
+        }
+    }
+
+    fn v075_deliver(rt: &AgentTaskRuntime, p: &AgentPrincipal, key: &str) -> TaskResult {
+        let id = rt
+            .submit_task(p, v075_request(key), "local")
+            .unwrap()
+            .1
+            .task_id;
+        rt.claim_task(&id, worker(), None).unwrap();
+        rt.submit_result(&id, "worker-1", result_input()).unwrap()
+    }
+
+    #[test]
+    fn v075_space_policy_inheritance_routing_snapshot_and_forced_plan() {
+        use TargetWorker::{Antigravity, Claude, Codex};
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+        let space = rt.create_space("policy", None).unwrap();
+        let sid = &space.space_id;
+        let policy = SpacePolicy {
+            inbox_mode: Some(AgentTaskInboxMode::NotifyDirect),
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            default_worker: Some(Claude),
+            acceptance_mode: Some(AcceptanceMode::User),
+            force_plan_review: Some(true),
+        };
+        assert!(matches!(
+            rt.set_space_policy("missing", None),
+            Err(TaskError::NotFound)
+        ));
+        rt.set_space_policy(sid, Some(policy.clone())).unwrap();
+        let saved = rt
+            .store
+            .load_all()
+            .0
+            .into_iter()
+            .find(|s| &s.space_id == sid)
+            .unwrap();
+        assert_eq!(saved.policy.as_ref(), Some(&policy));
+        let effective = rt
+            .snapshot()
+            .spaces
+            .into_iter()
+            .find(|s| &s.space.space_id == sid)
+            .unwrap()
+            .effective_policy;
+        assert_eq!(effective.inbox_mode, AgentTaskInboxMode::NotifyDirect);
+        assert_eq!(effective.workspace_mode, WorkspaceMode::Inplace);
+        assert_eq!(effective.default_worker, Some(Claude));
+        assert_eq!(effective.acceptance_mode, AcceptanceMode::User);
+        assert!(effective.force_plan_review);
+        let mut req = v075_request("space");
+        req.space = Some(sid.clone());
+        let expected_hash = req.clone().validate().unwrap().compute_hash();
+        let task = rt.submit_task(&p, req.clone(), "local").unwrap().1;
+        assert_eq!(task.status, AgentTaskStatus::Queued);
+        assert_eq!(task.workspace_mode, WorkspaceMode::Inplace);
+        assert_eq!(task.target_worker, None);
+        assert_eq!(task.effective_target_worker, Some(Claude));
+        assert_eq!(task.spec_hash, expected_hash);
+        let id = &task.task_id;
+        let mut w = worker();
+        w.worker_kind = "codex".into();
+        assert!(matches!(
+            rt.claim_task(id, w.clone(), None),
+            Err(TaskError::Conflict(_))
+        ));
+        req.idempotency_key = "explicit".into();
+        req.target_worker = Some("codex".into());
+        req.workspace_mode = Some(WorkspaceMode::ExternalWorktree);
+        let explicit = rt.submit_task(&p, req, "local").unwrap().1;
+        assert_eq!(explicit.workspace_mode, WorkspaceMode::ExternalWorktree);
+        assert_eq!(explicit.effective_target_worker, Some(Codex));
+        let detail = rt.get_task_detail(&explicit.task_id).unwrap();
+        let changed = rt
+            .override_task_worker(
+                &explicit.task_id,
+                Some(Antigravity),
+                detail.last_change_seq,
+                "desktop",
+            )
+            .unwrap();
+        assert_eq!(changed.effective_target_worker, Some(Antigravity));
+        assert_eq!(changed.space_default_worker, Some(Claude));
+        rt.set_space_policy(
+            sid,
+            Some(SpacePolicy {
+                default_worker: Some(Codex),
+                ..policy.clone()
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(id).unwrap().effective_target_worker,
+            Some(Claude)
+        );
+        rt.set_space_policy(DEFAULT_SPACE_ID, Some(policy)).unwrap();
+        rt.move_task_to_space(id, DEFAULT_SPACE_ID).unwrap();
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(SpacePolicy {
+                force_plan_review: Some(true),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let detail = rt.get_task_detail(id).unwrap();
+        assert_eq!(detail.space_default_worker, Some(Claude));
+        assert!(detail.effective_require_plan_review && !detail.spec.require_plan_review);
+        assert!(rt.list_tasks_for_mcp(Some(DEFAULT_SPACE_ID), None)[0].require_plan_review);
+        w.worker_kind = "claude".into();
+        let claim = rt.claim_task(id, w, None).unwrap();
+        assert_eq!(claim.status, AgentTaskStatus::Planning);
+        assert!(claim.effective_require_plan_review && !claim.spec.require_plan_review);
+        assert!(claim.boundary_notice.contains("PLAN-FIRST"));
+        assert!(matches!(
+            rt.submit_result(id, "worker-1", result_input()),
+            Err(TaskError::Conflict(_))
+        ));
+        rt.submit_plan(
+            id,
+            "worker-1",
+            PlanSubmitInput {
+                summary: "inspect".into(),
+                files_to_touch: vec![],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop",
+            id,
+            reply(AgentTaskReplyAction::ApprovePlan),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.submit_result(id, "worker-1", result_input())
+                .unwrap()
+                .status,
+            AgentTaskStatus::AwaitingReview
+        );
+        assert!(
+            rt.set_space_policy(sid, Some(SpacePolicy::default()))
+                .unwrap()
+                .policy
+                .is_none()
+        );
+        let inherited = effective_policy_for_space(&rt.current_state(), sid);
+        assert_eq!(inherited.inbox_mode, AgentTaskInboxMode::StrictApproval);
+        assert_eq!(inherited.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert_eq!(inherited.acceptance_mode, AcceptanceMode::Muse);
+        assert!(!inherited.force_plan_review);
+        assert_eq!(inherited.default_worker, None);
+        rt.set_space_archived(sid, true).unwrap();
+        assert!(matches!(
+            rt.set_space_policy(sid, None),
+            Err(TaskError::Conflict(_))
+        ));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn v075_clean_auto_accept_and_desktop_ack_survive_restart() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let token = &p.token_id;
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(v075_policy(AcceptanceMode::AutoWhenClean)),
+        )
+        .unwrap();
+        let result = v075_deliver(&rt, &p, "clean");
+        let id = &result.task_id;
+        assert_eq!(
+            result.status,
+            AgentTaskStatus::Completed,
+            "{:?}",
+            result.git_evidence
+        );
+        assert_eq!(evaluate_auto_accept_gate(&result), Ok(()));
+        let detail = rt.get_task_detail(id).unwrap();
+        assert!(detail.result_ack_required && detail.result_acked_at.is_none());
+        let events = detail.events;
+        assert_eq!(events[events.len() - 2].kind, "result_submitted");
+        assert_eq!(events.last().unwrap().kind, "auto_accepted");
+        assert_eq!(
+            events.last().unwrap().actor,
+            "policy:auto_accept_when_clean"
+        );
+        rt.set_space_policy(DEFAULT_SPACE_ID, Some(v075_policy(AcceptanceMode::User)))
+            .unwrap();
+        let manual = v075_deliver(&rt, &p, "manual");
+        rt.reply_task(
+            None,
+            "desktop",
+            &manual.task_id,
+            reply(AgentTaskReplyAction::Accept),
+        )
+        .unwrap();
+        let pending = rt.pending_results(token, None, None);
+        assert_eq!(pending["total_pending"], 2);
+        assert_eq!(rt.pending_results(token, None, Some(1))["has_more"], true);
+        assert_eq!(
+            rt.pending_results(token, Some("other"), None)["total_pending"],
+            0
+        );
+        assert_eq!(rt.pending_results("other", None, None)["total_pending"], 0);
+        for item in pending["pending_results"].as_array().unwrap() {
+            assert_eq!(item["auto_accepted"], item["task_id"] == *id);
+            assert_eq!(item["summary"], "Reviewed output");
+            assert!(item["completed_at"].is_string());
+        }
+        let access = rt.access.clone();
+        let restart = || {
+            AgentTaskRuntime::new(
+                &base.join("home"),
+                true,
+                WorkspaceMode::ManagedWorktree,
+                AgentTaskInboxMode::NotifyDirect,
+                access.clone(),
+            )
+        };
+        drop(rt);
+        let rt = restart();
+        assert_eq!(rt.pending_results(token, None, None), pending);
+        let feed = rt
+            .inspect_tasks(
+                token,
+                &TaskQuery {
+                    needs_attention: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(feed["needs_attention_count"], 2);
+        for item in feed["items"].as_array().unwrap() {
+            assert_eq!(item["pending_result_ack"], true);
+            assert_eq!(item["result_summary"], "Reviewed output");
+            assert!(item["result_acked_at"].is_null());
+            assert_eq!(item["available_actions"][0], "result_ack");
+        }
+        assert!(!rt.current_state().tasks[id].needs_local_attention());
+        let ack = rt.ack_result(token, id, Some("seen")).unwrap();
+        assert_eq!(ack["already_acked"], false);
+        drop(rt);
+        let rt = restart();
+        let duplicate = rt.ack_result(token, id, None).unwrap();
+        assert_eq!(duplicate["already_acked"], true);
+        assert_eq!(duplicate["result_acked_at"], ack["result_acked_at"]);
+        assert_eq!(
+            rt.store
+                .read_events(id)
+                .iter()
+                .filter(|e| e.kind == "result_acked")
+                .count(),
+            1
+        );
+        assert_eq!(rt.pending_results(token, None, None)["total_pending"], 1);
+        assert!(!rt.current_state().tasks[id].needs_attention());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn v075_legacy_completed_and_muse_accept_never_flood() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let token = &p.token_id;
+        let mut req = v075_request("legacy");
+        req.workspace_mode = Some(WorkspaceMode::Inplace);
+        let id = rt.submit_task(&p, req, "local").unwrap().1.task_id;
+        let mut old = rt.current_state().tasks[&id].clone();
+        old.status = AgentTaskStatus::Completed;
+        rt.store.save_task_meta(&old).unwrap();
+        let raw = serde_json::to_value(&old).unwrap();
+        for field in [
+            "space_default_worker",
+            "result_ack_required",
+            "result_acked_at",
+            "auto_accepted",
+            "completed_at",
+        ] {
+            assert!(raw.get(field).is_none());
+        }
+        let access = rt.access.clone();
+        drop(rt);
+        let rt = AgentTaskRuntime::new(
+            &base.join("home"),
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let (spaces, tasks, _, _) = rt.store.load_all();
+        assert!(
+            spaces
+                .iter()
+                .any(|s| s.space_id == DEFAULT_SPACE_ID && s.policy.is_none())
+        );
+        assert!(!tasks[&id].needs_attention());
+        assert!(!tasks[&id].result_ack_required && tasks[&id].result_acked_at.is_none());
+        assert_eq!(tasks[&id].space_default_worker, None);
+        let review = v075_deliver(&rt, &p, "muse");
+        let done = rt
+            .reply_task(
+                Some(token),
+                "muse",
+                &review.task_id,
+                reply(AgentTaskReplyAction::Accept),
+            )
+            .unwrap();
+        assert!(!done.result_ack_required && done.result_acked_at.is_some());
+        assert_eq!(rt.pending_results(token, None, None)["total_pending"], 0);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn v075_auto_accept_fallback_all_reasons_and_truncation() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(v075_policy(AcceptanceMode::AutoWhenClean)),
+        )
+        .unwrap();
+        let id = rt
+            .submit_task(&p, v075_request("fallback"), "local")
+            .unwrap()
+            .1
+            .task_id;
+        rt.claim_task(&id, worker(), None).unwrap();
+        let mut input = result_input();
+        let passed = ChecklistItem {
+            criterion: "test".into(),
+            status: ChecklistStatus::Passed,
+            evidence: "pass".into(),
+        };
+        input.checklist = vec![passed.clone(); 25];
+        input.checklist[24].status = ChecklistStatus::Blocked;
+        let effect = SideEffectRecord {
+            action: "post".into(),
+            target: "sample".into(),
+            reversible: Some(false),
+            recorded_by: None,
+            recorded_at: None,
+        };
+        input.side_effects = vec![effect.clone(); 13];
+        for item in input.side_effects.iter_mut().take(12) {
+            item.reversible = Some(true);
+        }
+        let result = rt.submit_result(&id, "worker-1", input).unwrap();
+        assert_eq!(result.status, AgentTaskStatus::AwaitingReview);
+        let events = rt.store.read_events(&id);
+        assert_eq!(events[events.len() - 2].kind, "result_submitted");
+        assert_eq!(events.last().unwrap().kind, "auto_accept_fallback");
+        assert_eq!(
+            events.last().unwrap().detail.as_deref(),
+            Some("checklist_not_passed, irreversible_side_effects")
+        );
+        assert!(evaluate_auto_accept_gate(&result).is_ok());
+        let record = rt.current_state().tasks[&id].clone();
+        let cases = [
+            "git_unavailable",
+            "evidence_incomplete",
+            "evidence_incomplete",
+            "drift_warnings_present",
+            "sensitive_paths_touched",
+            "out_of_scope_paths_touched",
+            "unverified_items_present",
+            "checklist_not_passed",
+            "checklist_not_passed",
+            "irreversible_side_effects",
+        ];
+        for (idx, reason) in cases.into_iter().enumerate() {
+            let mut r = result.clone();
+            let git = &mut r.git_evidence;
+            match idx {
+                0 => git.git_available = false,
+                1 => git.evidence_complete = None,
+                2 => git.evidence_complete = Some(false),
+                3 => git.drift_warnings.push("secret".into()),
+                4 => git.sensitive_paths_touched.push("secret".into()),
+                5 => git.out_of_scope_paths_touched.push("secret".into()),
+                6 => r.unverified.push("secret".into()),
+                7 => r.checklist[0].status = ChecklistStatus::Failed,
+                8 => r.checklist[0].status = ChecklistStatus::Blocked,
+                _ => r.side_effects.push(effect.clone()),
+            }
+            let mut task = record.clone();
+            let gate = evaluate_auto_accept_gate(&r);
+            assert_eq!(gate, Err(vec![reason]));
+            rt.apply_auto_accept(&mut task, &mut r, gate);
+            assert_eq!(task.status, AgentTaskStatus::AwaitingReview);
+            assert_eq!(r.status, AgentTaskStatus::AwaitingReview);
+            assert!(!task.result_ack_required);
+            let event = task.pending_events.last().unwrap();
+            assert_eq!(event.kind, "auto_accept_fallback");
+            assert_eq!(event.status, Some(AgentTaskStatus::AwaitingReview));
+            assert_eq!(event.actor, "policy:auto_accept_when_clean");
+            assert_eq!(event.detail.as_deref(), Some(reason));
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn v075_batch_accept_preserves_order_and_skips_invalid_without_writes() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        rt.set_space_policy(DEFAULT_SPACE_ID, Some(v075_policy(AcceptanceMode::User)))
+            .unwrap();
+        let a = v075_deliver(&rt, &p, "first").task_id;
+        let b = v075_deliver(&rt, &p, "second").task_id;
+        let queued = rt
+            .submit_task(&p, v075_request("queued"), "local")
+            .unwrap()
+            .1
+            .task_id;
+        let archived = rt
+            .submit_task(&p, v075_request("archived"), "local")
+            .unwrap()
+            .1
+            .task_id;
+        rt.set_task_archived(&archived, true).unwrap();
+        let deleting = v075_deliver(&rt, &p, "deleting").task_id;
+        rt.write_state().deleting.insert(deleting.clone());
+        assert!(matches!(
+            rt.batch_accept_tasks(&[], "desktop", None),
+            Err(TaskError::Invalid(_))
+        ));
+        assert!(matches!(
+            rt.batch_accept_tasks(&vec![a.clone(); 51], "desktop", None),
+            Err(TaskError::Invalid(_))
+        ));
+        let ids = [
+            b.clone(),
+            queued,
+            archived,
+            a.clone(),
+            b.clone(),
+            "absent".into(),
+            deleting,
+        ];
+        let out = rt.batch_accept_tasks(&ids, "desktop", Some("ok")).unwrap();
+        assert_eq!(out.accepted_ids, [b, a]);
+        assert_eq!(
+            out.skipped
+                .iter()
+                .map(|s| s.reason.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "not_awaiting_review",
+                "task_archived",
+                "task_not_found",
+                "task_being_deleted"
+            ]
+        );
+        for id in &out.accepted_ids {
+            let t = rt.get_task_detail(id).unwrap();
+            assert_eq!(t.status, AgentTaskStatus::Completed);
+            assert_eq!(t.latest_result.unwrap().status, AgentTaskStatus::Completed);
+            assert!(t.result_ack_required && t.result_acked_at.is_none());
+            assert_eq!(t.events.last().unwrap().kind, "accepted");
+        }
+        let cursor = rt.store.load_cursor();
+        assert!(
+            rt.batch_accept_tasks(&ids, "desktop", None)
+                .unwrap()
+                .accepted_ids
+                .is_empty()
+        );
+        assert_eq!(rt.store.load_cursor(), cursor);
+        assert_eq!(
+            rt.pending_results(&p.token_id, None, None)["total_pending"],
+            2
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -10338,6 +11126,11 @@ mod tests {
                             archived: bool| {
             let created_iso = created_at.to_rfc3339();
             TaskRecord {
+                space_default_worker: None,
+                result_ack_required: false,
+                result_acked_at: None,
+                auto_accepted: false,
+                completed_at: None,
                 routing_override: None,
                 routing_override_by: None,
                 routing_generation: 0,

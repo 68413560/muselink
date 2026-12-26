@@ -929,6 +929,11 @@ mod tests {
         };
 
         let make_task = |id: &str, status: AgentTaskStatus| TaskDetailView {
+            space_default_worker: None,
+            effective_acceptance_mode: Default::default(),
+            effective_require_plan_review: false,
+            result_ack_required: false,
+            result_acked_at: None,
             target_worker: None,
             effective_target_worker: None,
             routing_override: None,

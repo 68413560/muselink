@@ -37,8 +37,78 @@ pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 8;
 pub const DEFAULT_MAX_INBOX_HANDOFFS: usize = 32;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceMode {
+    User,
+    #[default]
+    Muse,
+    AutoWhenClean,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpacePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_mode: Option<crate::core::agent_tokens::AgentTaskInboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker: Option<TargetWorker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_mode: Option<AcceptanceMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_plan_review: Option<bool>,
+}
+
+impl SpacePolicy {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EffectivePolicy {
+    pub inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode,
+    pub workspace_mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_worker: Option<TargetWorker>,
+    pub acceptance_mode: AcceptanceMode,
+    pub force_plan_review: bool,
+}
+
+impl EffectivePolicy {
+    pub fn resolve(
+        global_inbox: crate::core::agent_tokens::AgentTaskInboxMode,
+        global_workspace: WorkspaceMode,
+        space: Option<&SpacePolicy>,
+    ) -> Self {
+        let policy = space.cloned().unwrap_or_default();
+        Self {
+            inbox_mode: policy.inbox_mode.unwrap_or(global_inbox),
+            workspace_mode: policy.workspace_mode.unwrap_or(global_workspace),
+            default_worker: policy.default_worker,
+            acceptance_mode: policy.acceptance_mode.unwrap_or_default(),
+            force_plan_review: policy.force_plan_review.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchAcceptSkipped {
+    pub task_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchAcceptOutcome {
+    pub accepted_ids: Vec<String>,
+    pub skipped: Vec<BatchAcceptSkipped>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSpace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<SpacePolicy>,
     pub space_id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -818,7 +888,9 @@ impl TaskRecord {
     }
 
     pub fn effective_target_worker(&self) -> Option<TargetWorker> {
-        self.routing_override.or(self.spec.target_worker)
+        self.routing_override
+            .or(self.spec.target_worker)
+            .or(self.space_default_worker)
     }
 
     pub fn visible_to_muse(&self) -> bool {
@@ -850,8 +922,17 @@ impl TaskRecord {
         self.token_id == token && self.visible_to_muse()
     }
 
+    pub fn needs_result_ack(&self) -> bool {
+        self.direction == TaskDirection::MuseToAgent
+            && self.status == AgentTaskStatus::Completed
+            && self.result_ack_required
+            && self.result_acked_at.is_none()
+    }
+
     pub fn needs_attention(&self) -> bool {
-        self.status.needs_attention() || (self.host_restarted_stale && self.status.is_active())
+        self.status.needs_attention()
+            || (self.host_restarted_stale && self.status.is_active())
+            || self.needs_result_ack()
     }
 
     /// 本地桌面/托盘待处理判定：不包含 `awaiting_muse_ack`（已放行送出、等待远端 Muse 签收，无需本机再次操作）。
@@ -914,6 +995,18 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_default_worker: Option<TargetWorker>,
+    // Legacy completed records must not populate the unread queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_ack_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_acked_at: Option<String>,
+    // Completion provenance must survive later CLI updates, moves and policy changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_override: Option<TargetWorker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1101,6 +1194,8 @@ pub struct MuseResultNoticeView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
+    pub result_ack_required: bool,
+    pub result_acked_at: Option<String>,
     pub target_worker: Option<TargetWorker>,
     pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
@@ -1173,6 +1268,11 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
+    pub space_default_worker: Option<TargetWorker>,
+    pub effective_acceptance_mode: AcceptanceMode,
+    pub effective_require_plan_review: bool,
+    pub result_ack_required: bool,
+    pub result_acked_at: Option<String>,
     pub target_worker: Option<TargetWorker>,
     pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
@@ -1242,6 +1342,7 @@ pub struct TaskDetailView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskSpaceSummary {
+    pub effective_policy: EffectivePolicy,
     #[serde(flatten)]
     pub space: TaskSpace,
     pub total_tasks: usize,

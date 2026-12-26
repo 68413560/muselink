@@ -586,6 +586,34 @@ async fn create_task_space(
     .map_err(|_| "failed to create task space".to_owned())?
 }
 #[tauri::command]
+async fn set_task_space_policy(
+    space_id: String,
+    policy: Option<core::agent_tasks::SpacePolicy>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskSpace, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_task_space_policy(&space_id, policy)
+    })
+    .await
+    .map_err(|_| "failed to set task space policy".to_owned())?
+}
+
+#[tauri::command]
+async fn batch_accept_agent_tasks(
+    task_ids: Vec<String>,
+    note: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::BatchAcceptOutcome, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.batch_accept_agent_tasks(&task_ids, note.as_deref())
+    })
+    .await
+    .map_err(|_| "failed to accept tasks".to_owned())?
+}
+
+#[tauri::command]
 async fn rename_task_space(
     space_id: String,
     name: String,
@@ -3471,6 +3499,8 @@ pub fn run() {
             run_agent_task_with_cli,
             stop_agent_task_cli_run,
             create_task_space,
+            set_task_space_policy,
+            batch_accept_agent_tasks,
             rename_task_space,
             update_task_space,
             get_agent_task_diff,

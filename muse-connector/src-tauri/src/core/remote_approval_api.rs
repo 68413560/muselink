@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+use super::agent_tasks::TaskError;
 use super::api::ApiState;
 use super::audit::{AuditEntry, now_iso};
 use super::exec_policy::RiskTier;
@@ -835,6 +836,26 @@ async fn api_decide_approval(
     )
 }
 
+fn task_approval_error(err: &TaskError) -> (StatusCode, &str) {
+    match err {
+        TaskError::NotFound => (StatusCode::NOT_FOUND, "task_not_found"),
+        TaskError::Disabled => (StatusCode::NOT_FOUND, "agent_tasks_unavailable"),
+        TaskError::Conflict(msg) => (
+            StatusCode::CONFLICT,
+            if msg.contains("not awaiting approval") {
+                "task_not_awaiting_approval"
+            } else if msg.contains("being deleted") {
+                "task_being_deleted"
+            } else if msg.contains("expired") {
+                "task_approval_expired"
+            } else {
+                err.message()
+            },
+        ),
+        _ => (StatusCode::BAD_REQUEST, err.message()),
+    }
+}
+
 async fn api_decide_task_approval(
     State(state): State<ApiState>,
     AxumPath(id): AxumPath<String>,
@@ -905,19 +926,20 @@ async fn api_decide_task_approval(
             )
         }
         Err(err) => {
+            let (status, code) = task_approval_error(&err);
             record_audit(
                 &state,
                 "POST",
                 "/approval/api/task-approvals/decide",
                 true,
                 Some(format!("rejected:{id}")),
-                404,
+                status.as_u16(),
                 Some(actor_label),
             );
             json_response(
-                StatusCode::NOT_FOUND,
+                status,
                 json!({
-                    "error": err.message(),
+                    "error": code,
                     "state": build_state_payload(&state, Some(&device)),
                 }),
             )
@@ -985,47 +1007,58 @@ async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Respons
     }
     let remote = state.remote_approval().unwrap();
     let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
-    if payload.tier.requires_remote_pin(payload.duration_sec) && remote.has_pin() {
-        if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
-            let tag = if payload.tier == TimedGrantTier::Full {
-                "pin_failed:timed_full"
+    let mandatory = payload.tier.requires_configured_pin(payload.duration_sec);
+    let grant_result = {
+        let _pin_gate = mandatory.then(|| exec.remote_pin_gate.lock().unwrap());
+        if payload.tier.requires_remote_pin(payload.duration_sec) {
+            let verification = if mandatory && !remote.has_pin() {
+                Err(PinVerifyError::Missing)
             } else {
-                "pin_failed:timed_sandbox_long"
+                remote.verify_pin_if_configured(payload.pin.as_deref())
             };
-            record_audit(
-                &state,
-                "POST",
-                "/approval/api/timed-grants",
-                true,
-                Some(tag.into()),
-                if err == PinVerifyError::Locked {
-                    429
+            if let Err(err) = verification {
+                drop(_pin_gate);
+                let tag = if payload.tier == TimedGrantTier::Full {
+                    "pin_failed:timed_full"
                 } else {
-                    403
-                },
-                Some(actor_label),
-            );
-            return pin_error_response(err);
+                    "pin_failed:timed_sandbox_long"
+                };
+                record_audit(
+                    &state,
+                    "POST",
+                    "/approval/api/timed-grants",
+                    true,
+                    Some(tag.into()),
+                    if err == PinVerifyError::Locked {
+                        429
+                    } else {
+                        403
+                    },
+                    Some(actor_label),
+                );
+                return pin_error_response(err);
+            }
         }
-    }
 
-    let Some(expected) = payload.expected.as_ref() else {
-        return json_response(
-            StatusCode::CONFLICT,
-            json!({"error": super::exec_runtime::ERR_GRANT_CHANGED}),
-        );
+        let Some(expected) = payload.expected.as_ref() else {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({"error": super::exec_runtime::ERR_GRANT_CHANGED}),
+            );
+        };
+        let actor = ApprovalActor::RemoteWeb {
+            device_id: device.device_id.clone(),
+            label: device.label.clone(),
+        };
+        exec.grant_timed_auto_approve_batch(
+            &token_ids,
+            payload.tier,
+            payload.duration_sec,
+            actor,
+            expected,
+        )
     };
-    let actor = ApprovalActor::RemoteWeb {
-        device_id: device.device_id.clone(),
-        label: device.label.clone(),
-    };
-    match exec.grant_timed_auto_approve_batch(
-        &token_ids,
-        payload.tier,
-        payload.duration_sec,
-        actor,
-        expected,
-    ) {
+    match grant_result {
         Ok(views) => {
             let joined_ids: Vec<&str> = views.iter().map(|v| v.token_id.as_str()).collect();
             record_audit(
@@ -1248,6 +1281,40 @@ async fn api_disable_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v075_task_approval_errors_use_stable_status_and_code() {
+        for (err, status, code) in [
+            (TaskError::NotFound, 404, "task_not_found"),
+            (TaskError::Disabled, 404, "agent_tasks_unavailable"),
+            (
+                TaskError::Conflict("task is not awaiting approval".into()),
+                409,
+                "task_not_awaiting_approval",
+            ),
+            (
+                TaskError::Conflict("task is already being deleted".into()),
+                409,
+                "task_being_deleted",
+            ),
+            (
+                TaskError::Conflict("approval expired".into()),
+                409,
+                "task_approval_expired",
+            ),
+            (
+                TaskError::Conflict("other conflict".into()),
+                409,
+                "other conflict",
+            ),
+            (TaskError::Invalid("invalid".into()), 400, "invalid"),
+        ] {
+            assert_eq!(
+                task_approval_error(&err),
+                (StatusCode::from_u16(status).unwrap(), code)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn poll_catches_changes_on_either_side_of_presence_registration() {
