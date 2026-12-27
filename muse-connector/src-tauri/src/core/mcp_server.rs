@@ -275,7 +275,8 @@ async fn handle_mcp_get(State(state): State<LocalMcpState>, req: Request) -> Res
     if !state.verify_bearer(req.headers()) {
         return unauthorized_resp();
     }
-    state.remove_session_from_headers(req.headers());
+    // Per MCP Streamable HTTP spec, returning 405 when SSE GET is unsupported must NOT
+    // terminate the active Mcp-Session-Id; explicit teardown uses DELETE /mcp.
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(header::ALLOW, "POST, DELETE")
@@ -3343,6 +3344,276 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_body["result"]["isError"], json!(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn phase6_streamable_http_get_405_preserves_session_brand_and_conflict_guard() {
+        use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::core::agent_tasks::model::{AgentTaskSubmitRequest, WorkspaceMode};
+        use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
+        use crate::core::cli_runner::TargetWorker;
+
+        let base = std::env::temp_dir().join(format!("muselink-mcp-get405-{}", token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let proj = root_dir.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let principal = AgentPrincipal {
+            token_id: "tok_get405".to_owned(),
+            muse_name: Some("Muse".to_owned()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_g4__1234".to_owned(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let (_, task) = rt
+            .submit_task(
+                &principal,
+                serde_json::from_value::<AgentTaskSubmitRequest>(json!({
+                    "title": "Streamable HTTP GET 405 session survival",
+                    "goal": "Ensure GET 405 does not drop session brand or conflict check",
+                    "root": "work",
+                    "cwd": "repo",
+                    "acceptance_criteria": ["Brand preserved after GET 405"],
+                    "out_of_scope": ["None"],
+                    "require_plan_review": false,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "p6-get405-1"
+                }))
+                .unwrap(),
+                "local",
+            )
+            .unwrap();
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let auth = format!("Bearer {}", mcp_state.token_secret());
+        let app = router(mcp_state);
+
+        // 1. initialize -> 200 OK + Mcp-Session-Id + Workbuddy registered.
+        let init_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": "WorkBuddy Connector",
+                                    "version": "5.13.2"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let sid = init_resp
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&TargetWorker::Workbuddy)
+        );
+
+        // 2. notifications/initialized -> 202 Accepted.
+        let notif_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, sid.clone())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/initialized"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+
+        // 3. Automatic SDK GET /mcp (SSE probe) -> 405 Method Not Allowed, MUST preserve session & brand.
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::ACCEPT, "text/event-stream")
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, sid.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            get_resp.headers().get(header::ALLOW).unwrap(),
+            "POST, DELETE"
+        );
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&TargetWorker::Workbuddy),
+            "GET /mcp 405 must NOT evict the active WorkBuddy session from connected_mcp_workers"
+        );
+
+        // 4. Subsequent tools/list on same SID succeeds and keeps Workbuddy visible.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, sid.clone())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/list",
+                            "params": {}
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&TargetWorker::Workbuddy)
+        );
+
+        // 5. Session-level brand conflict guard MUST still fire after GET 405.
+        let conflict_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, sid.clone())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "muselink_claim_task",
+                                "arguments": {
+                                    "task_id": task.task_id,
+                                    "worker_id": "spoof-claude",
+                                    "worker_kind": "claude"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let conflict_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(conflict_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conflict_body["result"]["isError"], json!(true));
+        assert!(
+            conflict_body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("conflicts with connected MCP session client"),
+            "unexpected conflict body: {conflict_body}"
+        );
+
+        // 6. Explicit DELETE /mcp -> 204 No Content removes the session and clears Workbuddy.
+        let del_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, sid)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+        assert!(
+            !rt.connected_mcp_workers()
+                .contains(&TargetWorker::Workbuddy),
+            "explicit DELETE /mcp must remove session and clear WorkBuddy from connected_mcp_workers"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

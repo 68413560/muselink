@@ -25,8 +25,8 @@
   - 在 `tunnel.rs` 中将 `verify_tailscale_https_ready` 返回值拆分为 `TailscaleHttpsReadyError::{Transient, ConfigurationConflict}`：仅在节点已运行且未禁用在线重连而 `CertDomains` 缺失时置 `configuration_conflict = true`；CLI 瞬时失败、状态解析失败、`BackendState != "Running"` 或节点离线重连中均保持 `Health::Degraded` 走既有指数退避自动恢复，并补充 `issue76_tailscale_transient_outage_does_not_freeze_conflict_and_recovers` 回归测试。
 - **补齐远程审批台协作任务错误四语本地化并区分完全放行错误码**：跨设备远程审批页（`/approval`）现已为任务不存在、状态已变化、正在删除、已归档、确认超时、功能关闭等协作错误提供完整四语提示且绝不泄露主机路径，同时将「多令牌同选」与「已有其他 Muse 开启完全放行」拆分为独立错误码，跨语言切换时映射依然稳定。
   - 在 `core/remote_approval_api.rs`、`core/exec_runtime.rs` 与 `core/remote_approval_assets/app.js` 中统一 `task_approval_error` 静态白名单错误码映射、拆分 `400 full_single_token_only` 与 `409 full_grant_conflict`（以 `Language::text` 四语集合做与当前语言无关的分类匹配），并补充 Safari 11.1+ 兼容四语字典与端到端 Playwright/Rust 回归。
-- **修复无定向任务迟到认领竞态与 MCP 客户端身份登记边界问题**：无显式定向目标的托管 CLI 任务在进程先退出后不再允许凭旧 `cli_run_id` 迟到认领卡死在执行中；同时加固了 MCP 严格 `checklist`/`verification_runs` 校验、按工具隔离的 30 分钟活跃时间戳与记录活动前的 `worker_kind` 控制字符/品牌冲突校验，防止宽松 `User-Agent` 或非法参数污染已连接客户端能力列表。
-  - 在 `core/agent_tasks/{model,runtime}.rs` 与 `core/mcp_server.rs` 中将 `cli_run_id` 校验移至 `claim_with_run` Phase 1 无条件执行并保留 Phase 1 绑定、将 `ConnectedMcpClient` 活跃时间改为按 `TargetWorker` 隔离的 `trusted_worker_seen_at`、在记录活动前经 `worker_kind_arg` 与 `infer_mcp_client_target_worker` 完成合法性与会话品牌冲突校验，并收紧 `muselink_submit_result` 结构化数组解析。
+- **修复无定向任务迟到认领竞态与 MCP 客户端会话/身份登记边界问题**：无显式定向目标的托管 CLI 任务在进程先退出后不再允许凭旧 `cli_run_id` 迟到认领卡死在执行中；同时修复 Streamable HTTP MCP 客户端握手后自动发送 `GET /mcp`（405）会意外注销会话导致客户端从能力列表消失的问题，并加固了 MCP 严格 `checklist`/`verification_runs` 校验、按工具隔离的 30 分钟活跃时间戳与记录活动前的 `worker_kind` 控制字符/品牌冲突校验。
+  - 在 `core/agent_tasks/{model,runtime}.rs` 与 `core/mcp_server.rs` 中将 `cli_run_id` 校验移至 `claim_with_run` Phase 1 无条件执行并保留 Phase 1 绑定、移除 `handle_mcp_get` 中对 `remove_session_from_headers` 的误调用（仅保留 `DELETE /mcp` 显式注销并补全 `WorkBuddy Connector`/`codebuddy-code` 等真实握手名）、将 `ConnectedMcpClient` 活跃时间改为按 `TargetWorker` 隔离的 `trusted_worker_seen_at`、在记录活动前经 `worker_kind_arg` 与 `infer_mcp_client_target_worker` 完成合法性与会话品牌冲突校验，并收紧 `muselink_submit_result` 结构化数组解析。
 
 ## [v0.7.4] - 2026-12-25
 
