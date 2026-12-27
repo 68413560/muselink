@@ -3011,4 +3011,69 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn issue75_dsh_mcp_client_handshake_registers_dsh_worker() {
+        use crate::core::cli_runner::TargetWorker;
+
+        let base = std::env::temp_dir().join(format!("muselink-mcp-i75-{}", token::generate()));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::StrictApproval,
+            access,
+        );
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let app = router(mcp_state);
+        let init_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .header(header::USER_AGENT, "node")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": "dsh-mcp-client",
+                                    "version": "0.0.1"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        assert!(
+            rt.connected_mcp_workers().contains(&TargetWorker::Dsh),
+            "initialize from @deepseek-ai/dsh-mcp-client must expose dsh in connected_mcp_workers"
+        );
+        assert!(
+            rt.snapshot()
+                .connected_mcp_workers
+                .contains(&TargetWorker::Dsh),
+            "desktop snapshot must expose dsh after dsh-mcp-client initialize"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

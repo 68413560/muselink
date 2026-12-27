@@ -232,13 +232,30 @@ fn known_mcp_client_base(lower: &str) -> Option<TargetWorker> {
         "windsurf-vscode" | "windsurf_vscode" | "windsurf-desktop" | "windsurf_desktop"
         | "windsurf-mcp" | "windsurf_mcp" => Some(TargetWorker::Windsurf),
         "cline-vscode" | "cline_vscode" | "cline-mcp" | "cline_mcp" => Some(TargetWorker::Cline),
-        "workbuddy-mcp" | "workbuddy_mcp" | "workbuddy-client" | "workbuddy_client"
-        | "workbuddy-agent" | "workbuddy_agent" => Some(TargetWorker::Workbuddy),
-        "codebuddy-mcp" | "codebuddy_mcp" | "codebuddy-vscode" | "codebuddy_vscode"
-        | "codebuddy-desktop" | "codebuddy_desktop" => Some(TargetWorker::Codebuddy),
-        "dsh-mcp" | "dsh_mcp" | "deepseek-harness-mcp" | "deepseek_harness_mcp" => {
-            Some(TargetWorker::Dsh)
-        }
+        "workbuddy-mcp"
+        | "workbuddy_mcp"
+        | "workbuddy-mcp-client"
+        | "workbuddy_mcp_client"
+        | "workbuddy-client"
+        | "workbuddy_client"
+        | "workbuddy-agent"
+        | "workbuddy_agent" => Some(TargetWorker::Workbuddy),
+        "codebuddy-mcp"
+        | "codebuddy_mcp"
+        | "codebuddy-mcp-client"
+        | "codebuddy_mcp_client"
+        | "codebuddy-vscode"
+        | "codebuddy_vscode"
+        | "codebuddy-desktop"
+        | "codebuddy_desktop" => Some(TargetWorker::Codebuddy),
+        "dsh-mcp"
+        | "dsh_mcp"
+        | "dsh-mcp-client"
+        | "dsh_mcp_client"
+        | "deepseek-harness-mcp"
+        | "deepseek_harness_mcp"
+        | "deepseek-harness-mcp-client"
+        | "deepseek_harness_mcp_client" => Some(TargetWorker::Dsh),
         _ => None,
     }
 }
@@ -5146,12 +5163,17 @@ mod tests {
             ("WorkBuddy", TargetWorker::Workbuddy),
             ("WorkBuddy/1.2.0", TargetWorker::Workbuddy),
             ("workbuddy-mcp", TargetWorker::Workbuddy),
+            ("workbuddy-mcp-client", TargetWorker::Workbuddy),
             ("CodeBuddy", TargetWorker::Codebuddy),
             ("CodeBuddy-vscode", TargetWorker::Codebuddy),
             ("codebuddy-mcp/0.9.1", TargetWorker::Codebuddy),
+            ("codebuddy-mcp-client", TargetWorker::Codebuddy),
             ("dsh", TargetWorker::Dsh),
             ("deepseek-harness/0.5.0", TargetWorker::Dsh),
             ("dsh-mcp", TargetWorker::Dsh),
+            ("dsh-mcp-client", TargetWorker::Dsh),
+            ("dsh-mcp-client/0.0.1", TargetWorker::Dsh),
+            ("deepseek-harness-mcp-client", TargetWorker::Dsh),
         ] {
             assert_eq!(
                 infer_mcp_client_target_worker(client),
