@@ -3076,4 +3076,273 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn issue75_workbuddy_and_codebuddy_real_handshakes_work_end_to_end() {
+        use crate::core::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::core::agent_tasks::model::{AgentTaskSubmitRequest, WorkspaceMode};
+        use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
+        use crate::core::cli_runner::TargetWorker;
+
+        let base = std::env::temp_dir().join(format!("muselink-mcp-wb-{}", token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let proj = root_dir.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let principal = AgentPrincipal {
+            token_id: "tok_wb_i75".to_owned(),
+            muse_name: Some("Muse".to_owned()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_wb__1234".to_owned(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let auth = format!("Bearer {}", mcp_state.token_secret());
+        let app = router(mcp_state);
+
+        // 1. WorkBuddy Desktop RemoteMcpClientController sends clientInfo.name = "WorkBuddy Connector".
+        let wb_conn_init = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": "WorkBuddy Connector",
+                                    "version": "5.13.2"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wb_conn_init.status(), StatusCode::OK);
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&TargetWorker::Workbuddy),
+            "WorkBuddy Connector initialize must expose workbuddy in connected_mcp_workers"
+        );
+
+        // 2. CodeBuddy CLI sends clientInfo.name = "codebuddy-code".
+        let cb_init = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": "codebuddy-code",
+                                    "version": "1.0.0"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_init.status(), StatusCode::OK);
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&TargetWorker::Codebuddy),
+            "codebuddy-code initialize must expose codebuddy in connected_mcp_workers"
+        );
+
+        // 3. WorkBuddy Agent Runtime (OverriddenUnderlyingMCPServerStreamableHttp) sends its mcp.json
+        // server key ("muselink") as clientInfo.name, then passes worker_kind="workbuddy" on tool calls.
+        let (_, task) = rt
+            .submit_task(
+                &principal,
+                serde_json::from_value::<AgentTaskSubmitRequest>(json!({
+                    "title": "WorkBuddy real handshake test",
+                    "goal": "Verify targeted claim from WorkBuddy runtime",
+                    "root": "work",
+                    "cwd": "repo",
+                    "target_worker": "workbuddy",
+                    "acceptance_criteria": ["Claimed by workbuddy"],
+                    "out_of_scope": ["Other workers"],
+                    "require_plan_review": false,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "wb-real-handshake-1"
+                }))
+                .unwrap(),
+                "local",
+            )
+            .unwrap();
+        let rt_init = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": "muselink",
+                                    "version": "1.0.0"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rt_init.status(), StatusCode::OK);
+        let rt_sid = rt_init
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        // A wrong worker_kind ("claude") must be rejected on the workbuddy-targeted task.
+        let wrong_claim = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth.clone())
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, rt_sid.clone())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "muselink_claim_task",
+                                "arguments": {
+                                    "task_id": task.task_id,
+                                    "worker_id": "claude-1",
+                                    "worker_kind": "claude"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let wrong_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(wrong_claim.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wrong_body["result"]["isError"], json!(true));
+
+        // WorkBuddy passing worker_kind="workbuddy" on the same "muselink" runtime session succeeds.
+        let ok_claim = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, auth)
+                    .header(header::USER_AGENT, "node")
+                    .header(MCP_SESSION_HEADER, rt_sid)
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "muselink_claim_task",
+                                "arguments": {
+                                    "task_id": task.task_id,
+                                    "worker_id": "workbuddy-1",
+                                    "worker_kind": "workbuddy"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ok_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_claim.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_body["result"]["isError"], json!(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

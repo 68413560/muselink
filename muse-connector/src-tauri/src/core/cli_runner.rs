@@ -239,11 +239,23 @@ fn known_mcp_client_base(lower: &str) -> Option<TargetWorker> {
         | "workbuddy-client"
         | "workbuddy_client"
         | "workbuddy-agent"
-        | "workbuddy_agent" => Some(TargetWorker::Workbuddy),
+        | "workbuddy_agent"
+        | "workbuddy connector"
+        | "workbuddy-connector"
+        | "workbuddy_connector"
+        | "workbuddy-daemon"
+        | "workbuddy_daemon"
+        | "workbuddy-acp-client"
+        | "workbuddy_acp_client" => Some(TargetWorker::Workbuddy),
         "codebuddy-mcp"
         | "codebuddy_mcp"
         | "codebuddy-mcp-client"
         | "codebuddy_mcp_client"
+        | "codebuddy-code"
+        | "codebuddy_code"
+        | "codebuddy connector"
+        | "codebuddy-connector"
+        | "codebuddy_connector"
         | "codebuddy-vscode"
         | "codebuddy_vscode"
         | "codebuddy-desktop"
@@ -5162,9 +5174,15 @@ mod tests {
         for (client, expected) in [
             ("WorkBuddy", TargetWorker::Workbuddy),
             ("WorkBuddy/1.2.0", TargetWorker::Workbuddy),
+            ("WorkBuddy Connector", TargetWorker::Workbuddy),
+            ("WorkBuddy Connector/5.13.2", TargetWorker::Workbuddy),
+            ("workbuddy-daemon", TargetWorker::Workbuddy),
+            ("workbuddy-acp-client", TargetWorker::Workbuddy),
             ("workbuddy-mcp", TargetWorker::Workbuddy),
             ("workbuddy-mcp-client", TargetWorker::Workbuddy),
             ("CodeBuddy", TargetWorker::Codebuddy),
+            ("codebuddy-code", TargetWorker::Codebuddy),
+            ("CodeBuddy Connector", TargetWorker::Codebuddy),
             ("CodeBuddy-vscode", TargetWorker::Codebuddy),
             ("codebuddy-mcp/0.9.1", TargetWorker::Codebuddy),
             ("codebuddy-mcp-client", TargetWorker::Codebuddy),

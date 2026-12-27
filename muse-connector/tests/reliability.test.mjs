@@ -2900,11 +2900,12 @@ test("Phase 5 P2-01/02/03: remote mixed banner, live badge language switch, and 
   assert.equal(fallbackId, "timed-switch");
 });
 
-test("v0.7.5 mesh safety notice: layered Connection checklist and separate Serve/Funnel/Cloudflare exposure copy", async t => {
-  // 1. Desktop Connection page: Serve shows plain-language notice, hides port checklist by default, expands on click.
+test("v0.7.5 mesh safety notice: layered Connection checklist, per-OS help tooltip, and separate Serve/Funnel/Cloudflare exposure copy", async t => {
+  // 1. Desktop Connection page (Windows): Serve shows plain-language notice + `?` hover tooltip + Windows-specific checklist.
   const { page, update } = await setup(t, false, {
     view: "connection",
-    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 } },
+    platform: "windows",
+    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 8443 } },
   });
   const notice = page.locator('[data-slot="tailscale-mesh-notice"]');
   await notice.waitFor({ state: "visible" });
@@ -2913,17 +2914,40 @@ test("v0.7.5 mesh safety notice: layered Connection checklist and separate Serve
   assert.ok(serveText.includes("文件共享或远程桌面"));
   assert.equal(await page.locator("#tailscale-mesh-checklist").count(), 0);
 
+  // Hovering the `?` icon reveals the OS-specific hardening tooltip with the active port.
+  const helpBtn = notice.locator('[data-slot="tailscale-mesh-help"]');
+  await helpBtn.hover();
+  const winTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(winTip.includes("Windows 收紧方式"));
+  assert.ok(winTip.includes("HTTPS :8443"));
+
   await notice.getByRole("button", { name: "查看端口与自查清单" }).click();
   const checklist = page.locator("#tailscale-mesh-checklist");
   await checklist.waitFor({ state: "visible" });
-  const checklistText = await checklist.innerText();
-  assert.ok(checklistText.includes("135、139、445"));
-  assert.ok(checklistText.includes("3389"));
-  assert.ok(checklistText.includes("5900"));
-  assert.ok(checklistText.includes("不会改动你的系统防火墙"));
+  const winChecklist = await checklist.innerText();
+  assert.ok(winChecklist.includes("135、139、445"));
+  assert.ok(winChecklist.includes("3389"));
+  assert.ok(!winChecklist.includes("5900"));
+  assert.ok(winChecklist.includes("HTTPS :8443"));
+  assert.ok(winChecklist.includes("不会改动你的系统防火墙"));
+
+  // macOS platform switches checklist & tooltip to macOS paths (and warns against Shields Up).
+  await update({ platform: "macos" });
+  const macChecklist = await checklist.innerText();
+  assert.ok(macChecklist.includes("系统设置 → 通用 → 共享"));
+  assert.ok(macChecklist.includes("5900"));
+  assert.ok(macChecklist.includes("Shields Up"));
+  assert.ok(!macChecklist.includes("3389"));
+
+  // Linux platform switches checklist to ufw/firewalld/nftables & tailscale0.
+  await update({ platform: "linux" });
+  const linuxChecklist = await checklist.innerText();
+  assert.ok(linuxChecklist.includes("tailscale0"));
+  assert.ok(linuxChecklist.includes("ufw / firewalld / nftables"));
+  assert.ok(!linuxChecklist.includes("系统设置 → 通用 → 共享"));
 
   // Funnel shows distinct copy (public + Tailscale network), not Serve copy.
-  await update({ desktop: { exec_enabled: true, provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 } } });
+  await update({ platform: "windows", desktop: { exec_enabled: true, provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 } } });
   const funnelText = await notice.innerText();
   assert.ok(funnelText.includes("Funnel 入口公网可达"));
   assert.ok(!funnelText.includes("不暴露公网"));
