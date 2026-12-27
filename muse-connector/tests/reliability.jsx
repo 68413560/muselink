@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 import Tasks from "@/pages/tasks";
+import Connection from "@/pages/connection";
 import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import Connect from "@/components/local-mcp-card";
 import Roots from "@/pages/roots";
@@ -161,12 +162,16 @@ window.renderQA = (patch) => {
   const bridge = {
     snapshot: {
       profile: "development", platform: "macos", everything_bundled: false,
+      dependencies: { tailscale: true, cloudflared: true },
+      status: { state: "connected", effective_https_port: 443 },
       desktop: { exec_enabled: true, search_backend: { mode: "auto", external: { executable: "", args: [], fallback_to_built_in: true } } },
       token_store_state: "loaded", agent_enabled: true, exec_available: true, exec_enabled: true, exec_supported: true,
       index_status: { state: "ready", bytes: 1024 }, home: "/qa/home", log_bytes: 0,
       exec_sessions: [], ...state, agent_tokens: state.tokens,
     },
     windowVisible: true,
+    tailscalePreflight: null,
+    async checkTailscalePreflight() {},
     async run(_, command, args) {
       window.calls.push({ command, args });
       if (state.commandErrors?.[command]) {
@@ -250,6 +255,27 @@ window.renderQA = (patch) => {
           <div className="mx-auto max-w-3xl">
             <Connect bridge={bridge} snapshot={bridge.snapshot} confirm={() => {}} />
           </div>
+        ) : state.view === "connection" ? (
+          <Connection
+            bridge={bridge}
+            deviceName={{
+              value: "QA-PC",
+              draft: "QA-PC",
+              saved: "QA-PC",
+              dirty: false,
+              saving: false,
+              setDraft: () => {},
+              save: async () => true,
+              reset: () => {},
+            }}
+            confirm={() => {}}
+            guideVisible={false}
+            guiding
+            guideCanContinue={false}
+            onDirtyChange={() => {}}
+            onStartGuide={() => {}}
+            onCollapseGuide={() => {}}
+          />
         ) : state.view === "page" ? (
           <TasksTest bridge={bridge} />
         ) : state.view === "timer" ? (

@@ -2899,3 +2899,54 @@ test("Phase 5 P2-01/02/03: remote mixed banner, live badge language switch, and 
   const fallbackId = await page.evaluate(() => document.activeElement?.id ?? null);
   assert.equal(fallbackId, "timed-switch");
 });
+
+test("v0.7.5 mesh safety notice: layered Connection checklist and separate Serve/Funnel/Cloudflare exposure copy", async t => {
+  // 1. Desktop Connection page: Serve shows plain-language notice, hides port checklist by default, expands on click.
+  const { page, update } = await setup(t, false, {
+    view: "connection",
+    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 } },
+  });
+  const notice = page.locator('[data-slot="tailscale-mesh-notice"]');
+  await notice.waitFor({ state: "visible" });
+  const serveText = await notice.innerText();
+  assert.ok(serveText.includes("不暴露公网"));
+  assert.ok(serveText.includes("文件共享或远程桌面"));
+  assert.equal(await page.locator("#tailscale-mesh-checklist").count(), 0);
+
+  await notice.getByRole("button", { name: "查看端口与自查清单" }).click();
+  const checklist = page.locator("#tailscale-mesh-checklist");
+  await checklist.waitFor({ state: "visible" });
+  const checklistText = await checklist.innerText();
+  assert.ok(checklistText.includes("135、139、445"));
+  assert.ok(checklistText.includes("3389"));
+  assert.ok(checklistText.includes("5900"));
+  assert.ok(checklistText.includes("不会改动你的系统防火墙"));
+
+  // Funnel shows distinct copy (public + Tailscale network), not Serve copy.
+  await update({ desktop: { exec_enabled: true, provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 } } });
+  const funnelText = await notice.innerText();
+  assert.ok(funnelText.includes("Funnel 入口公网可达"));
+  assert.ok(!funnelText.includes("不暴露公网"));
+
+  // Cloudflare hides Tailscale mesh notice completely.
+  await update({ desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example", https_port: 443 } } });
+  assert.equal(await notice.count(), 0);
+
+  // 2. Remote approval modal: Serve / Funnel / Cloudflare each have distinct, non-mixed exposure descriptions.
+  const remote = await setup(t, true, { exposure: "public", exposure_channel: "cloudflare_named", has_pin: true });
+  await remote.page.locator("#timed-switch").click();
+  await remote.page.locator("#tm-tier-full").click();
+  const cfDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(cfDesc.includes("公网可达"));
+  assert.ok(!cfDesc.includes("Tailnet"));
+
+  await remote.update({ exposure: "public", exposure_channel: "tailscale_funnel" });
+  const fnDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(fnDesc.includes("公网可达"));
+  assert.ok(fnDesc.includes("Tailnet"));
+
+  await remote.update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
+  const svDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(svDesc.includes("Tailnet"));
+  assert.ok(svDesc.includes("文件共享或远程桌面"));
+});

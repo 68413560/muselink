@@ -60,8 +60,9 @@
       tmExposureCloudflareTitle: "当前连接暴露面：Cloudflare 命名隧道（公网）",
       tmExposureFunnelTitle: "当前连接暴露面：Tailscale Funnel（公网）",
       tmExposurePublicDesc: "完全放行将在公网可达通道下开放无沙箱远程命令执行。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。",
+      tmExposureFunnelDesc: "完全放行将在公网可达通道下开放无沙箱远程命令执行，且本机处于 Tailnet 组网中（建议核对本机共享或远程桌面开关）。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。",
       tmExposureTailnetTitle: "当前连接暴露面：Tailnet 内网",
-      tmExposureTailnetDesc: "当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备风险依然存在；授权仅存内存（重启或暂停即清空）。",
+      tmExposureTailnetDesc: "当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备互访风险依然存在（建议确认未对外开放多余的文件共享或远程桌面）；授权仅存内存（重启或暂停即清空）。",
       tmExposureLocalTitle: "当前连接暴露面：本机连接",
       tmExposureLocalDesc: "授权仅存内存（重启或暂停即清空），开启后命令将跳过写受限沙箱与高风险确认。",
       tmPinMissingExtendedFull: "远程开启超过 24 小时的完全放行前，请先在目标电脑的 MuseLink「权限 → 远程审批」中设置高风险确认密码。",
@@ -309,8 +310,9 @@
       tmExposureCloudflareTitle: "Current exposure: Cloudflare Named Tunnel (Public)",
       tmExposureFunnelTitle: "Current exposure: Tailscale Funnel (Public)",
       tmExposurePublicDesc: "Full auto-approve enables unsandboxed remote command execution over a public endpoint. Grants remain memory-only (cleared on restart or pause); avoid leaving them unattended.",
+      tmExposureFunnelDesc: "Full auto-approve enables unsandboxed remote command execution over a public endpoint while this host is also on your Tailnet (review local file sharing and remote desktop settings as needed). Grants remain memory-only (cleared on restart or pause); avoid leaving them unattended.",
       tmExposureTailnetTitle: "Current exposure: Tailnet Private",
-      tmExposureTailnetDesc: "Reachable only within your Tailnet, though prompt-injection and peer-device risks still apply. Grants remain memory-only (cleared on restart or pause).",
+      tmExposureTailnetDesc: "Reachable only within your Tailnet, though prompt-injection and peer-device access risks still apply (check that unneeded file sharing or remote desktop services are off). Grants remain memory-only (cleared on restart or pause).",
       tmExposureLocalTitle: "Current exposure: Local",
       tmExposureLocalDesc: "Grants remain memory-only (cleared on restart or pause) and bypass the write-restricted sandbox and high-risk prompts.",
       tmPinMissingExtendedFull: "Set a high-risk confirmation password in MuseLink (Permissions → Remote Approval) on the target PC before enabling remote Full auto-approve beyond 24 hours.",
@@ -558,8 +560,9 @@
       tmExposureCloudflareTitle: "現在の公開範囲：Cloudflare 名前付きトンネル（公開）",
       tmExposureFunnelTitle: "現在の公開範囲：Tailscale Funnel（公開）",
       tmExposurePublicDesc: "完全自動承認は、公開エンドポイント経由でサンドボックス外のコマンド実行を許可します。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureFunnelDesc: "完全自動承認は、公開エンドポイント経由でサンドボックス外のコマンド実行を許可します。本機は Tailnet 内にもあるため、ファイル共有やリモートデスクトップの設定も確認してください。許可はメモリのみ（再起動・一時停止で消去）です。",
       tmExposureTailnetTitle: "現在の公開範囲：Tailnet 内網",
-      tmExposureTailnetDesc: "同一 Tailnet 内のみ到達可能ですが、プロンプトインジェクションや同一網端末のリスクは残ります。許可はメモリのみ（再起動・一時停止で消去）です。",
+      tmExposureTailnetDesc: "同一 Tailnet 内のみ到達可能ですが、プロンプトインジェクションや同一網端末からのアクセスリスクは残ります（不要なファイル共有やリモートデスクトップがオフか確認してください）。許可はメモリのみ（再起動・一時停止で消去）です。",
       tmExposureLocalTitle: "現在の公開範囲：ローカル接続",
       tmExposureLocalDesc: "許可はメモリのみ（再起動・一時停止で消去）で、書き込み制限サンドボックスと高リスク確認をスキップします。",
       tmPinMissingExtendedFull: "24 時間を超えるリモート完全自動承認を有効にする前に、対象 PC の MuseLink「権限 → リモート承認」で高リスク確認パスワードを設定してください。",
@@ -807,8 +810,9 @@
       tmExposureCloudflareTitle: "현재 노출 범위: Cloudflare 명명된 터널(공개)",
       tmExposureFunnelTitle: "현재 노출 범위: Tailscale Funnel(공개)",
       tmExposurePublicDesc: "전체 허용은 공용 엔드포인트에서 샌드박스 없는 원격 명령 실행을 허용합니다. 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
+      tmExposureFunnelDesc: "전체 허용은 공용 엔드포인트에서 샌드박스 없는 원격 명령 실행을 허용하며, 이 PC는 Tailnet에도 연결되어 있습니다(필요 시 파일 공유·원격 데스크톱 설정 점검). 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
       tmExposureTailnetTitle: "현재 노출 범위: Tailnet 사설망",
-      tmExposureTailnetDesc: "같은 Tailnet 내 기기에서만 접근 가능하지만 프롬프트 인젝션 및 동일 망 위험은 여전히 존재합니다. 권한은 메모리에만 유지됩니다.",
+      tmExposureTailnetDesc: "같은 Tailnet 내 기기에서만 접근 가능하지만 프롬프트 인젝션과 동일 망 기기 접근 위험은 여전히 존재합니다(불필요한 파일 공유나 원격 데스크톱이 꺼져 있는지 확인하세요). 권한은 메모리에만 유지(재시작/일시 중지 시 초기화)됩니다.",
       tmExposureLocalTitle: "현재 노출 범위: 로컬 연결",
       tmExposureLocalDesc: "권한은 메모리에만 유지(재시작/일시 중지 시 초기화)되며 쓰기 제한 샌드박스와 고위험 확인을 건너뜁니다.",
       tmPinMissingExtendedFull: "24시간을 초과하는 원격 전체 허용을 켜기 전에 대상 PC의 MuseLink「권한 → 원격 승인」에서 고위험 확인 비밀번호를 먼저 설정해 주세요.",
@@ -3208,11 +3212,13 @@
             : channel === "tailscale_serve"
               ? d.tmExposureTailnetTitle
               : d.tmExposureLocalTitle;
-      $("tm-exposure-desc").textContent = isPublic
-        ? d.tmExposurePublicDesc
-        : channel === "tailscale_serve"
-          ? d.tmExposureTailnetDesc
-          : d.tmExposureLocalDesc;
+      $("tm-exposure-desc").textContent = channel === "tailscale_funnel"
+        ? d.tmExposureFunnelDesc
+        : isPublic
+          ? d.tmExposurePublicDesc
+          : channel === "tailscale_serve"
+            ? d.tmExposureTailnetDesc
+            : d.tmExposureLocalDesc;
     }
 
     const durSec = getSelectedDurationSec();

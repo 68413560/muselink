@@ -476,9 +476,11 @@ export default function TimedGrantDialog({
                 </span>
               </div>
               <p className="text-foreground/85">
-                {isPublicExposure
+                {providerKind === "cloudflare_named"
                   ? t("完全放行将在公网可达通道下开放无沙箱远程命令执行。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。")
-                  : t("当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备风险依然存在；授权仅存内存（重启或暂停即清空）。")}
+                  : providerKind === "tailscale"
+                    ? t("完全放行将在公网可达通道下开放无沙箱远程命令执行，且本机处于 Tailnet 组网中（建议核对本机共享或远程桌面开关）。授权仅存内存（重启或暂停即清空），请勿长时间无人值守开启。")
+                    : t("当前仅同 Tailnet 内网设备可达，但云端提示词注入与同网段设备互访风险依然存在（建议确认未对外开放多余的文件共享或远程桌面）；授权仅存内存（重启或暂停即清空）。")}
               </p>
             </div>
           ) : null}

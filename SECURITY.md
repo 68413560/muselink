@@ -14,7 +14,7 @@ Security updates are provided for the latest released version.
 ## 安全架构摘要 / Security Architecture Summary
 
 - **官方自定义连接器接入，零账号接触 / Official custom connector, zero Muse account credentials**: 经 Muse 官方 Custom Connector 接入，不保存 Muse 账号、密码或登录会话，不模拟登录，也不调用非官方接口。
-- **按暴露面可选零公网暴露 / Exposure-aware endpoints**: 支持仅 Tailnet 内网可达的 Tailscale Serve，以及需令牌鉴权的 Tailscale Funnel / Cloudflare 命名隧道。
+- **按暴露面可选零公网暴露 / Exposure-aware endpoints**: 支持仅 Tailnet 内网可达的 Tailscale Serve，以及需令牌鉴权的 Tailscale Funnel / Cloudflare 命名隧道。使用 Tailscale 组网（Serve / Funnel）时，Tailscale 默认允许同账号下的设备互访本机共享服务——客户端连接页与完全放行弹窗提供分层自查提醒（建议按需核对 Windows `135/139/445/3389`、macOS/Linux `22/445/5900` 共享/远程端口及 Tailscale ACL；MuseLink 仅作提醒，不修改系统防火墙或共享设置）。
 - **文件句柄与敏感路径防护 / OS-handle & sensitive-path protection**: 读写均经打开后的 OS 内核句柄复核，默认屏蔽私钥、凭证目录、浏览器凭据库及 `remote-approval.json`；外部搜索命令（JSON v1）仅限本机桌面端配置、无 Shell `argv` 启动并剥离敏感与 `MUSE_*` 环境变量、自动对配置程序与引用的本地脚本施加写保护，所有返回路径统一经授权根、敏感目录、子目录令牌与重解析点二次过滤。
 - **macOS 网络卷隔离 / macOS network volume isolation**: 已保存的网络目录在卸载后保留网络属性，同名本地目录不会继承网络授权，也不能用于反向交接；网络卷禁止命令执行。Saved network folders retain their network designation while offline; local folders at the same path cannot inherit the network grant or supply files for reverse handoff, and commands remain disabled on network volumes.
 - **三平台原生写受限命令沙箱 / Cross-platform write-restricted command sandboxes**: 命令执行默认关闭；开启后在 Windows（`WRITE_RESTRICTED` 受限令牌 + 工作区派生 SID + `.git` 守卫句柄）、Linux（优先 `bubblewrap`，不可用时回退内核原生 Landlock LSM ≥ 5.13）与 macOS（内置 Seatbelt / `sandbox-exec`）写受限沙箱中运行，锁定 `.git/hooks`（Windows 与 macOS 同步锁死 `.git/config` 及 `.git` 覆写/重命名）并剥离敏感环境变量；任一平台沙箱不可用时严格 fail-closed 拒绝执行，绝不静默降级无沙箱。保存的开启偏好不代表运行时可用；启动、重新开启、手动重检及运行期沙箱后端异常时均在独立阻塞线程池中异步带超时校验，检测失败时立即停止执行并隐藏命令工具。
