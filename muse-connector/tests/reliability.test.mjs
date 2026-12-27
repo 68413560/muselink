@@ -2857,3 +2857,45 @@ test("tasks: batch accept quick selection bar handles clean only, select all, cl
   await dialog.getByRole("button", { name: "验收已选（0）" }).waitFor();
   assert.equal(await dialog.getByRole("button", { name: "验收已选（0）" }).isDisabled(), true);
 });
+
+test("Phase 5 P2-01/02/03: remote mixed banner, live badge language switch, and cross-poll Adjust focus recovery", async t => {
+  const activeTokens = tokens.slice(0, 2);
+  const mixedGrants = [
+    { ...grant("A"), tier: "sandbox" },
+    { ...grant("B"), tier: "full", expires_at_ms: Date.now() + 2 * 86400 * 1000 },
+  ];
+  const { page, update } = await setup(t, true, {
+    tokens: activeTokens,
+    timed_grants: mixedGrants,
+    has_pin: false,
+  });
+
+  // P2-01 + P2-02: mixed Full + Sandbox banner never implies both are Full, and conn-badge updates immediately on language switch.
+  const expectedByLocale = [
+    ["zh-CN", "另含 1 个沙箱免审批", "监听中"],
+    ["en", "+1 sandbox", "Listening"],
+    ["ja", "ほかサンドボックス 1 件", "監視中"],
+    ["ko", "샌드박스 1개 포함", "대기 중"],
+  ];
+  for (const [locale, bannerSub, connLabel] of expectedByLocale) {
+    await page.locator("#lang-toggle-btn").click();
+    await page.locator(`.lang-option[data-lang="${locale}"]`).click();
+    const bannerText = await page.locator("#timed-banner").innerText();
+    assert.ok(bannerText.includes(bannerSub), `[${locale}] expected "${bannerSub}" in "${bannerText}"`);
+    assert.equal(await page.locator("#conn-badge").innerText(), connLabel);
+  }
+
+  // P2-03: opening Adjust for B, surviving a poll DOM rebuild, then cancelling restores focus to the rebuilt Adjust button for B.
+  await page.locator('#timed-list [data-adjust-token-id="B"]').click();
+  await update({ seq: 11, timed_grants: mixedGrants });
+  await page.locator("#tm-cancel-btn").click();
+  const focusedToken = await page.evaluate(() => document.activeElement?.dataset?.adjustTokenId ?? null);
+  assert.equal(focusedToken, "B");
+
+  // P2-03 fallback: if B's grant disappears mid-dialog, focus falls back cleanly to #timed-switch.
+  await page.locator('#timed-list [data-adjust-token-id="B"]').click();
+  await update({ seq: 12, timed_grants: [mixedGrants[0]] });
+  await page.locator("#tm-cancel-btn").click();
+  const fallbackId = await page.evaluate(() => document.activeElement?.id ?? null);
+  assert.equal(fallbackId, "timed-switch");
+});

@@ -40,6 +40,7 @@
       timedIdleBadge: "空闲",
       timedDaysShort: "{0}天",
       bannerMultiSuffix: "等 {0} 个令牌",
+      bannerMixedSandboxSuffix: "另含 {0} 个沙箱免审批",
       bannerKillBtn: "收回授权",
       tmLeadMultiSandbox: "已选的 {0} 个 Muse 令牌将在限定时间内同时自动放行沙箱内的中低风险命令；高风险与非沙箱命令仍需人工审批。",
       tmSelectUngranted: "全选未授权",
@@ -288,6 +289,7 @@
       timedIdleBadge: "Idle",
       timedDaysShort: "{0}d",
       bannerMultiSuffix: "+{0} more",
+      bannerMixedSandboxSuffix: "+{0} sandbox",
       bannerKillBtn: "Revoke",
       tmLeadMultiSandbox: "The {0} selected Muse tokens will auto-approve low/medium sandboxed commands for the selected duration; high-risk and unsandboxed commands still require manual approval.",
       tmSelectUngranted: "Select ungranted",
@@ -536,6 +538,7 @@
       timedIdleBadge: "待機中",
       timedDaysShort: "{0}日",
       bannerMultiSuffix: "ほか {0} 件",
+      bannerMixedSandboxSuffix: "ほかサンドボックス {0} 件",
       bannerKillBtn: "許可を取り消す",
       tmLeadMultiSandbox: "選択した {0} 件の Muse トークンは指定時間内、サンドボックス内の中低リスクコマンドを自動許可します。高リスク・非サンドボックスは引き続き手動確認が必要です。",
       tmSelectUngranted: "未許可を全選択",
@@ -784,6 +787,7 @@
       timedIdleBadge: "유휴",
       timedDaysShort: "{0}일",
       bannerMultiSuffix: "외 {0}개",
+      bannerMixedSandboxSuffix: "샌드박스 {0}개 포함",
       bannerKillBtn: "권한 회수",
       tmLeadMultiSandbox: "선택한 {0}개의 Muse 토큰이 지정 시간 동안 샌드박스 내 중·저위험 명령을 동시에 자동 승인합니다. 고위험·비샌드박스는 계속 수동 확인이 필요합니다.",
       tmSelectUngranted: "미허용 전체 선택",
@@ -1455,13 +1459,18 @@
     $("tokens-title").textContent = d.tokensTitle;
     $("tokens-sub").textContent = d.tokensSub;
     $("timed-add-btn").textContent = d.timedAddOther;
+    if (lastConnStatus) {
+      setConnBadge(lastConnStatus);
+    }
     updateModalCopy();
     if (!$("revoke-modal-backdrop").classList.contains("hidden")) {
       renderRevokeModal();
     }
   }
 
+  let lastConnStatus = null;
   function setConnBadge(status) {
+    lastConnStatus = status;
     const d = t();
     const el = $("conn-badge");
     if (status === "offline") {
@@ -1514,9 +1523,14 @@
     const info = document.createElement("div");
     info.className = "timed-banner-info";
     const title = document.createElement("span");
-    const extraSuffix = grants.length > 1
-      ? ` · ${d.bannerMultiSuffix.replace("{0}", String(lang === "zh-CN" ? grants.length : grants.length - 1))}`
-      : "";
+    const sandboxCount = grants.filter((g) => g.tier !== "full").length;
+    const fullCount = grants.length - sandboxCount;
+    let extraSuffix = "";
+    if (hasFull && sandboxCount > 0 && fullCount === 1) {
+      extraSuffix = ` · ${d.bannerMixedSandboxSuffix.replace("{0}", String(sandboxCount))}`;
+    } else if (grants.length > 1) {
+      extraSuffix = ` · ${d.bannerMultiSuffix.replace("{0}", String(lang === "zh-CN" ? grants.length : grants.length - 1))}`;
+    }
     title.textContent = `⚠ ${hasFull ? d.bannerFull : d.bannerSandbox} · ${leadGrant.token_label}${extraSuffix}`;
     const timer = document.createElement("span");
     timer.className = "banner-timer";
@@ -2001,6 +2015,7 @@
         const adjustBtn = document.createElement("button");
         adjustBtn.type = "button";
         adjustBtn.className = "btn btn-outline btn-sm";
+        adjustBtn.dataset.adjustTokenId = g.token_id;
         adjustBtn.textContent = d.btnAdjust;
         adjustBtn.addEventListener("click", () => openTimedModal(g.token_id, g.tier));
         actions.append(adjustBtn);
@@ -3280,6 +3295,7 @@
   }
 
   let timedModalTrigger = null;
+  let timedModalTriggerTokenId = null;
   function openTimedModal(presetTokenId, presetTier) {
     timedModalTrigger = document.activeElement;
     const tokens = getExecTokens();
@@ -3291,6 +3307,7 @@
     const targetId = typeof presetTokenId === "string" && tokens.some((tok) => tok.id === presetTokenId)
       ? presetTokenId
       : null;
+    timedModalTriggerTokenId = targetId;
     if (targetId) {
       modalSelectedTokens = new Set([targetId]);
       modalTier = presetTier === "full" ? "full" : "sandbox";
@@ -3323,8 +3340,29 @@
     clearInterval(modalCountdownTimer);
     const wasOpen = !$("timed-modal-backdrop").classList.contains("hidden");
     $("timed-modal-backdrop").classList.add("hidden");
-    if (wasOpen && timedModalTrigger) timedModalTrigger.focus();
+    if (wasOpen) {
+      if (timedModalTrigger && timedModalTrigger.isConnected) {
+        timedModalTrigger.focus();
+      } else if (timedModalTriggerTokenId) {
+        const candidates = $("timed-list").querySelectorAll("[data-adjust-token-id]");
+        let nextBtn = null;
+        for (let i = 0; i < candidates.length; i++) {
+          if (candidates[i].dataset.adjustTokenId === timedModalTriggerTokenId) {
+            nextBtn = candidates[i];
+            break;
+          }
+        }
+        if (nextBtn) {
+          nextBtn.focus();
+        } else if ($("timed-switch")) {
+          $("timed-switch").focus();
+        }
+      } else if ($("timed-switch")) {
+        $("timed-switch").focus();
+      }
+    }
     timedModalTrigger = null;
+    timedModalTriggerTokenId = null;
   }
 
   async function submitTimedModal() {

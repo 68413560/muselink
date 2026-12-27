@@ -1776,12 +1776,11 @@ fn check_tailscale_https_ready_kind(node: &Value) -> Result<(), TailscaleHttpsRe
         )));
     }
     if !has_valid_cert_domain(node) {
-        if node
+        let node_online = node
             .get("Self")
             .and_then(|self_node| self_node.get("Online"))
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
+            .and_then(Value::as_bool);
+        if node_online != Some(true) {
             return Err(TailscaleHttpsReadyError::Transient(crate::profile::msg(
                 "Tailscale 节点正在重连，等待恢复在线后将自动重试",
                 "Tailscale node is reconnecting; MuseLink will retry automatically once it is back online",
@@ -3150,6 +3149,7 @@ exec /bin/sleep 15
         assert!(
             check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": []
             }))
             .unwrap_err()
@@ -3158,6 +3158,7 @@ exec /bin/sleep 15
         assert!(
             check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": null
             }))
             .unwrap_err()
@@ -3270,6 +3271,7 @@ exec /bin/sleep 15
         for cert_domains in [json!([""]), json!(["  "]), json!("host.ts.net"), json!(123)] {
             let err = check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": cert_domains
             }))
             .unwrap_err();
@@ -3325,6 +3327,18 @@ exec /bin/sleep 15
                         "CertDomains": []
                     })
                     .to_string()),
+                    3 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": null,
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    4 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": null },
+                        "CertDomains": []
+                    })
+                    .to_string()),
                     _ => Ok(json!({
                         "BackendState": "Running",
                         "Self": { "Online": true },
@@ -3334,7 +3348,7 @@ exec /bin/sleep 15
                 };
             }
             if args.get(1) == Some(&"status") {
-                return if p < 3 {
+                return if p < 5 {
                     Ok(json!({}).to_string())
                 } else {
                     Ok(serve_cfg_cli.to_string())
@@ -3349,7 +3363,7 @@ exec /bin/sleep 15
             ..Default::default()
         };
 
-        for p in 0..3 {
+        for p in 0..5 {
             phase.store(p, std::sync::atomic::Ordering::SeqCst);
             let err = manager.start(&settings, 18790, false).await.unwrap_err();
             assert!(!err.is_empty(), "phase {p} must return an error");
@@ -3360,7 +3374,7 @@ exec /bin/sleep 15
         }
 
         // Tailscale finishes updating and comes back online -> start recovers cleanly.
-        phase.store(3, std::sync::atomic::Ordering::SeqCst);
+        phase.store(5, std::sync::atomic::Ordering::SeqCst);
         let obs = manager.start(&settings, 18790, false).await.unwrap();
         assert!(obs.configured);
         assert!(obs.online);
